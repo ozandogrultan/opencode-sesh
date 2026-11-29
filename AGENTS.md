@@ -309,7 +309,8 @@ clear a dialog (`forkEntry` checks `alive`).
   (`captureSearchInput`: a prepended listener that appends `event.sequence`
   for keys without Ctrl/Option/Super, so every layout, symbol and Caps Lock
   works, and stops propagation so neither the keymap nor the composer sees
-  it); Backspace and Esc (exits) stay in a priority-20 base layer. Click the
+  it; while a delete is armed it lets `y`/`n` through to the confirm layer and
+  drops other text); Backspace and Esc (exits) stay in a priority-20 base layer. Click the
   box to activate, click elsewhere to leave.
 - **`/sesh` is the plugin's slash**, registered with
   `slash: { name: "sesh" }` on the `api.command.register` entry — that is the

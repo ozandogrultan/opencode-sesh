@@ -310,15 +310,17 @@ function typedText(event: TypedKey): string | undefined {
 
 // Prepended so printable keys never reach the keymap (stopPropagation) or the
 // focused composer (preventDefault); control keys stay in the keymap layer.
-// While paused (an armed delete), keys go to the keymap so y/n still answer it.
-function captureSearchInput(renderer: TuiPluginApi["renderer"], append: (input: string) => void, paused?: () => boolean): () => void {
+// While a delete is armed, y/n go to the keymap to answer it and other text is
+// dropped, so it neither edits the query nor leaks into the composer.
+function captureSearchInput(renderer: TuiPluginApi["renderer"], append: (input: string) => void, armed?: () => boolean): () => void {
   const listener = (event: TypedKey) => {
-    if (paused?.()) return
     const text = typedText(event)
     if (text === undefined) return
+    const confirming = armed?.()
+    if (confirming && (text === "y" || text === "n")) return
     event.preventDefault()
     event.stopPropagation()
-    append(text)
+    if (!confirming) append(text)
   }
   renderer.keyInput.prependListener("keypress", listener)
   return () => renderer.keyInput.off("keypress", listener)
@@ -1889,7 +1891,7 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
     setPendingDelete(undefined)
   }
 
-  // Deleting is irreversible, so ctrl+x arms the row and a second ctrl+x (or y)
+  // Deleting is irreversible, so option+d arms the row and a second option+d (or y)
   // commits it. The arm survives pointer movement — edge-hover flicker must
   // not eat the confirm — and is cleared by the five-second timeout, n, Esc,
   // collapsing the section, or the delete itself.

@@ -327,11 +327,22 @@ try {
     assert.match(frame(), /Sess\b/, frame())
     assert.doesNotMatch(frame(), /Sessy/, "y must not type into search while a delete is armed\n" + frame())
     assert.ok([...layers].some((layer) => layer.bindings.some((binding) => binding.key === "y")), "the delete must stay armed for y")
+    let unhandled = 0
+    const onKey = (event) => { if (!event.defaultPrevented) unhandled++ }
+    setup.renderer.keyInput.on("keypress", onKey)
+    press("a")
+    setup.mockInput.pressKey("y", { shift: true })
+    press("y")
+    setup.renderer.keyInput.off("keypress", onKey)
+    await setup.flush()
+    assert.equal(unhandled, 1, "while armed only y reaches the keymap; other text is dropped, not leaked to the composer")
+    assert.doesNotMatch(frame(), /Sess[aY]/, "text typed while armed must not edit the query\n" + frame())
   }
   press("escape")
   await setup.flush()
   for (let i = 0; i < 4; i++) press("backspace")
   press("escape")
+  await setup.mockMouse.moveTo(0, 0)
   await resize(26, 40)
   setMessage("hi")
   await setup.flush()
