@@ -305,9 +305,12 @@ clear a dialog (`forkEntry` checks `alive`).
   Option-P previews in a full-size overlay over the picker; Esc first closes the
   preview, then the picker on the next press.
 - An inline `<input>` in a slot does **not** receive keyboard focus. Sidebar and
-  home search are keymap-captured queries (priority-20 base layer, letters /
-  space / backspace, Esc exits); click the box to activate, click elsewhere to
-  leave.
+  home search capture typed text from the keypress stream while active
+  (`captureSearchInput`: a prepended listener that appends `event.sequence`
+  for keys without Ctrl/Option/Super, so every layout, symbol and Caps Lock
+  works, and stops propagation so neither the keymap nor the composer sees
+  it); Backspace and Esc (exits) stay in a priority-20 base layer. Click the
+  box to activate, click elsewhere to leave.
 - **`/sesh` is the plugin's slash**, registered with
   `slash: { name: "sesh" }` on the `api.command.register` entry — that is the
   only way to open the dialog. A markdown command under `commands/` cannot drive
@@ -333,8 +336,8 @@ clear a dialog (`forkEntry` checks `alive`).
   their measured width rather than hard-clipping against the age column.
 - **Hover shortcuts yield to typing.** Sidebar and home rows bind Option-P/D/S/R
   only while hovered; `/` is never a hover shortcut (click the search box to
-  search sessions). Any keypress no keymap layer
-  consumed (composer typing) drops the hover (`releaseHoverOnTyping`), and
+  search sessions). Any keypress that neither a keymap layer nor search
+  capture consumed (composer typing) drops the hover (`releaseHoverOnTyping`), and
   pointer movement over a row restores it. A resting pointer must never shadow
   composer keys such as Option-D (delete word).
 - **Delete in the TUI is two-step.** The first `option+d` arms `pendingDelete`,
