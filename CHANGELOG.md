@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.4] - 2026-11-29
+
+### Fixed
+
+- **tui:** Capture typed text in session search on any layout (#71)
+
 ## [2.4.3] - 2026-11-29
 
 ### Fixed
@@ -660,6 +666,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixture-database regression suite, TypeScript typechecking, and ShellCheck in
   CI.
 
+[2.4.4]: https://github.com/ozandogrultan/opencode-sesh/compare/v2.4.3...v2.4.4
 [2.4.3]: https://github.com/ozandogrultan/opencode-sesh/compare/v2.4.2...v2.4.3
 [2.4.2]: https://github.com/ozandogrultan/opencode-sesh/compare/v2.4.1...v2.4.2
 [2.4.1]: https://github.com/ozandogrultan/opencode-sesh/compare/v2.4.0...v2.4.1
