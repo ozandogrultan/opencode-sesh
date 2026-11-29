@@ -7,6 +7,7 @@ import { transformSync } from "@babel/core"
 import { createSignal } from "solid-js"
 import { RGBA } from "@opentui/core"
 import { createTestRenderer } from "@opentui/core/testing"
+import { createDefaultOpenTuiKeymap } from "@opentui/keymap/opentui"
 import { render } from "@opentui/solid"
 import { resolvePanelImport, stripCmuxEnv } from "./dialog-harness.mjs"
 
@@ -64,6 +65,7 @@ export function HomeFixture(props) {
     </box>
   )
 }
+export { searchBindings }
 `
 const { code } = transformSync(source + fixture, {
   filename: "tui-home.tsx",
@@ -79,7 +81,7 @@ const { code } = transformSync(source + fixture, {
     },
   } })],
 })
-const { HomeFixture } = await import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`)
+const { HomeFixture, searchBindings } = await import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`)
 
 const setup = await createTestRenderer({ width: 80, height: 24 })
 const [message, setMessage] = createSignal("first line\nsecond line\nthird line\nfourth line\nfifth line\nsixth line")
@@ -422,4 +424,29 @@ try {
 assert.ok(pollDisposed, "home list must unsubscribe from polling")
 assert.equal(layers.size, 0, "home list must release its keyboard captures")
 assert.equal(setup.renderer.listenerCount("resize"), resizeListeners, "home list must remove its resize listener")
+
+// Search keys go through the real keymap matcher: it lowercases binding names
+// and compares modifiers, so shifted input must hit shift+ bindings.
+for (const kittyKeyboard of [false, true]) {
+  const keys = await createTestRenderer({ width: 20, height: 4, kittyKeyboard })
+  try {
+    let query = ""
+    createDefaultOpenTuiKeymap(keys.renderer).registerLayer({
+      priority: 20,
+      bindings: searchBindings((input) => { query = input === "\b" ? query.slice(0, -1) : query + input }, () => {}),
+    })
+    // Kitty terminals send a shifted symbol as its US-layout base key + shift.
+    const usBase = { "_": "-", "@": "2", "+": "=", ":": ";", "?": "/", "!": "1", "(": "9", ")": "0" }
+    const typed = "aZ README_v2:(x)? @a+b!/c"
+    for (const ch of typed) {
+      if (/[A-Z]/.test(ch)) keys.mockInput.pressKey(ch.toLowerCase(), { shift: true })
+      else if (kittyKeyboard && usBase[ch]) keys.renderer.stdin.emit("data", Buffer.from(`\x1b[${usBase[ch].charCodeAt(0)}:${ch.charCodeAt(0)};2u`))
+      else keys.mockInput.pressKey(ch)
+    }
+    keys.mockInput.pressBackspace()
+    assert.equal(query, typed.slice(0, -1), `search must accept shifted keys (kitty: ${kittyKeyboard})`)
+  } finally {
+    await keys.dispose()
+  }
+}
 console.log("tui home layout tests passed (multiline/wrapped prompts, resize, narrow rows, pins, search, empty/error states, cleanup)")

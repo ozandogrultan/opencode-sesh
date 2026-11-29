@@ -287,14 +287,20 @@ function queryTail(query: string, width: number): string {
 // whatever vertical space it gets: overflow scrolls inside the stretched
 // scrollbox. The picker (option+o) remains the place for transcript search.
 
-// Uppercase is included deliberately: a search box that silently drops shifted
-// letters cannot be used for acronyms or paths like README.
-const SEARCH_KEYS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.@/+:,?!()[]".split("")
+// The keymap matches a key's lowercased name plus its modifiers, so "A" is the
+// same binding as "a" and never matches Shift+a; capitals need shift+ bindings.
+// Kitty keyboard mode reports shifted symbols by their base key (US layout),
+// legacy mode by the symbol itself, so those get both forms.
+const SEARCH_KEYS = "abcdefghijklmnopqrstuvwxyz0123456789-_.@/+:,?!()[]".split("")
+const SHIFTED_SYMBOL_BASES: Record<string, string> = { "_": "-", "@": "2", "+": "=", ":": ";", "?": "/", "!": "1", "(": "9", ")": "0" }
 
 function searchBindings(append: (input: string) => void, exit: () => void) {
   return [
     ...SEARCH_KEYS.map((ch) => ({ key: ch, preventDefault: true, cmd: () => append(ch) })),
+    ...SEARCH_KEYS.filter((ch) => /[a-z]/.test(ch)).map((ch) => ({ key: `shift+${ch}`, preventDefault: true, cmd: () => append(ch.toUpperCase()) })),
+    ...Object.entries(SHIFTED_SYMBOL_BASES).map(([ch, base]) => ({ key: `shift+${base}`, preventDefault: true, cmd: () => append(ch) })),
     { key: "space", preventDefault: true, cmd: () => append(" ") },
+    { key: "shift+space", preventDefault: true, cmd: () => append(" ") },
     { key: "backspace", preventDefault: true, cmd: () => append("\b") },
     { key: "escape", preventDefault: true, cmd: exit },
   ]
