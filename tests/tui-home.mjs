@@ -310,6 +310,32 @@ try {
     await setup.flush()
   }
 
+  // An armed delete pauses search capture, so y/n still answer it.
+  await resize(80, 40)
+  await search()
+  for (const key of "Sess") press(key)
+  await setup.flush()
+  {
+    const lines = frame().split("\n")
+    const y = lines.findIndex((line) => line.includes("Session 0"))
+    await setup.mockMouse.moveTo(lines[y].indexOf("Session 0"), y)
+    await setup.flush()
+    press("alt+d")
+    await setup.flush()
+    await press("y")
+    await setup.flush()
+    assert.match(frame(), /Sess\b/, frame())
+    assert.doesNotMatch(frame(), /Sessy/, "y must not type into search while a delete is armed\n" + frame())
+    assert.ok([...layers].some((layer) => layer.bindings.some((binding) => binding.key === "y")), "the delete must stay armed for y")
+  }
+  press("escape")
+  await setup.flush()
+  for (let i = 0; i < 4; i++) press("backspace")
+  press("escape")
+  await resize(26, 40)
+  setMessage("hi")
+  await setup.flush()
+
   // Narrow list: a pinned directory marks the title once its column is hidden,
   // a long query shows its end, and the no-match notice fits.
   setPins({ sessions: [], directories: ["/project"] })

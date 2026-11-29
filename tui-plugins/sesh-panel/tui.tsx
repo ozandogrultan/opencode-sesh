@@ -310,8 +310,10 @@ function typedText(event: TypedKey): string | undefined {
 
 // Prepended so printable keys never reach the keymap (stopPropagation) or the
 // focused composer (preventDefault); control keys stay in the keymap layer.
-function captureSearchInput(renderer: TuiPluginApi["renderer"], append: (input: string) => void): () => void {
+// While paused (an armed delete), keys go to the keymap so y/n still answer it.
+function captureSearchInput(renderer: TuiPluginApi["renderer"], append: (input: string) => void, paused?: () => boolean): () => void {
   const listener = (event: TypedKey) => {
+    if (paused?.()) return
     const text = typedText(event)
     if (text === undefined) return
     event.preventDefault()
@@ -2048,7 +2050,7 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
       priority: 20,
       bindings: searchBindings(appendQuery, () => setSearching(false)),
     })
-    const disposeCapture = captureSearchInput(props.api.renderer, appendQuery)
+    const disposeCapture = captureSearchInput(props.api.renderer, appendQuery, () => Boolean(pendingDelete()))
     disposeSearch = () => {
       disposeCapture()
       disposeLayer()
@@ -2523,7 +2525,7 @@ function HomeSessions(props: { api: TuiPluginApi } & PinProps) {
       priority: 20,
       bindings: searchBindings(appendQuery, () => setSearching(false)),
     })
-    const disposeCapture = captureSearchInput(props.api.renderer, appendQuery)
+    const disposeCapture = captureSearchInput(props.api.renderer, appendQuery, () => Boolean(pendingDelete()))
     disposeSearch = () => {
       disposeCapture()
       disposeLayer()
