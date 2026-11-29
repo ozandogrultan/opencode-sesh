@@ -7,6 +7,7 @@ import { transformSync } from "@babel/core"
 import { createSignal } from "solid-js"
 import { RGBA } from "@opentui/core"
 import { createTestRenderer } from "@opentui/core/testing"
+import { registerCommaBindings } from "@opentui/keymap/addons"
 import { createDefaultOpenTuiKeymap } from "@opentui/keymap/opentui"
 import { render } from "@opentui/solid"
 import { resolvePanelImport, stripCmuxEnv } from "./dialog-harness.mjs"
@@ -425,26 +426,40 @@ assert.ok(pollDisposed, "home list must unsubscribe from polling")
 assert.equal(layers.size, 0, "home list must release its keyboard captures")
 assert.equal(setup.renderer.listenerCount("resize"), resizeListeners, "home list must remove its resize listener")
 
-// Search keys go through the real keymap matcher: it lowercases binding names
-// and compares modifiers, so shifted input must hit shift+ bindings.
+// Search keys go through the real keymap matcher with OpenCode's comma
+// expander: it lowercases binding names and compares modifiers, so shifted
+// input must hit shift+ bindings, and a "," binding would fail to parse.
 for (const kittyKeyboard of [false, true]) {
   const keys = await createTestRenderer({ width: 20, height: 4, kittyKeyboard })
   try {
     let query = ""
-    createDefaultOpenTuiKeymap(keys.renderer).registerLayer({
+    const keymap = createDefaultOpenTuiKeymap(keys.renderer)
+    registerCommaBindings(keymap)
+    const errors = []
+    keymap.on("error", (error) => errors.push(error.message ?? String(error)))
+    keymap.registerLayer({
       priority: 20,
       bindings: searchBindings((input) => { query = input === "\b" ? query.slice(0, -1) : query + input }, () => {}),
     })
+    assert.deepEqual(errors, [], "every search binding must parse")
     // Kitty terminals send a shifted symbol as its US-layout base key + shift.
     const usBase = { "_": "-", "@": "2", "+": "=", ":": ";", "?": "/", "!": "1", "(": "9", ")": "0" }
-    const typed = "aZ README_v2:(x)? @a+b!/c"
-    for (const ch of typed) {
+    const typed = "abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789 -_.@/+:?!()[]x"
+    const type = (ch) => {
       if (/[A-Z]/.test(ch)) keys.mockInput.pressKey(ch.toLowerCase(), { shift: true })
       else if (kittyKeyboard && usBase[ch]) keys.renderer.stdin.emit("data", Buffer.from(`\x1b[${usBase[ch].charCodeAt(0)}:${ch.charCodeAt(0)};2u`))
       else keys.mockInput.pressKey(ch)
     }
+    for (const ch of typed) type(ch)
     keys.mockInput.pressBackspace()
     assert.equal(query, typed.slice(0, -1), `search must accept shifted keys (kitty: ${kittyKeyboard})`)
+    let unhandled = 0
+    const onKey = (event) => { if (!event.defaultPrevented) unhandled++ }
+    keys.renderer.keyInput.on("keypress", onKey)
+    type(",")
+    keys.renderer.keyInput.off("keypress", onKey)
+    assert.equal(query, typed.slice(0, -1), "a comma cannot be bound, so search must not capture it")
+    assert.equal(unhandled, 1, "an unbound comma must reach the composer")
   } finally {
     await keys.dispose()
   }

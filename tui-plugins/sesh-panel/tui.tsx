@@ -290,8 +290,9 @@ function queryTail(query: string, width: number): string {
 // The keymap matches a key's lowercased name plus its modifiers, so "A" is the
 // same binding as "a" and never matches Shift+a; capitals need shift+ bindings.
 // Kitty keyboard mode reports shifted symbols by their base key (US layout),
-// legacy mode by the symbol itself, so those get both forms.
-const SEARCH_KEYS = "abcdefghijklmnopqrstuvwxyz0123456789-_.@/+:,?!()[]".split("")
+// legacy mode by the symbol itself, so those get both forms. OpenCode splits
+// binding strings on ",", so a comma cannot be bound.
+const SEARCH_KEYS = "abcdefghijklmnopqrstuvwxyz0123456789-_.@/+:?!()[]".split("")
 const SHIFTED_SYMBOL_BASES: Record<string, string> = { "_": "-", "@": "2", "+": "=", ":": ";", "?": "/", "!": "1", "(": "9", ")": "0" }
 
 function searchBindings(append: (input: string) => void, exit: () => void) {
