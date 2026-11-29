@@ -287,21 +287,47 @@ function queryTail(query: string, width: number): string {
 // whatever vertical space it gets: overflow scrolls inside the stretched
 // scrollbox. The picker (option+o) remains the place for transcript search.
 
-// The keymap matches a key's lowercased name plus its modifiers, so "A" is the
-// same binding as "a" and never matches Shift+a; capitals need shift+ bindings.
-// Kitty keyboard mode reports shifted symbols by their base key (US layout),
-// legacy mode by the symbol itself, so those get both forms. OpenCode splits
-// binding strings on ",", so a comma cannot be bound.
-const SEARCH_KEYS = "abcdefghijklmnopqrstuvwxyz0123456789-_.@/+:?!()[]".split("")
-const SHIFTED_SYMBOL_BASES: Record<string, string> = { "_": "-", "@": "2", "+": "=", ":": ";", "?": "/", "!": "1", "(": "9", ")": "0" }
+type TypedKey = {
+  sequence: string
+  ctrl: boolean
+  meta: boolean
+  super?: boolean
+  capsLock?: boolean
+  preventDefault(): void
+  stopPropagation(): void
+}
+
+// The event's `sequence` is the typed text in every keyboard mode and layout,
+// which per-key bindings cannot match (the keymap normalizes names, kitty
+// reports shifted symbols as base key + shift, OpenCode splits bindings on ",").
+function typedText(event: TypedKey): string | undefined {
+  if (event.ctrl || event.meta || event.super) return undefined
+  const text = event.sequence
+  if (!text || /[\u0000-\u001f\u007f]/.test(text)) return undefined
+  // Kitty with Caps Lock reports the lowercase letter and only flags the lock.
+  return event.capsLock && /^[a-z]$/.test(text) ? text.toUpperCase() : text
+}
+
+// Prepended so printable keys never reach the keymap (stopPropagation) or the
+// focused composer (preventDefault); control keys stay in the keymap layer.
+// While a delete is armed, y/n go to the keymap to answer it and other text is
+// dropped, so it neither edits the query nor leaks into the composer.
+function captureSearchInput(renderer: TuiPluginApi["renderer"], append: (input: string) => void, armed?: () => boolean): () => void {
+  const listener = (event: TypedKey) => {
+    const text = typedText(event)
+    if (text === undefined) return
+    const confirming = armed?.()
+    if (confirming && (text === "y" || text === "n")) return
+    event.preventDefault()
+    event.stopPropagation()
+    if (!confirming) append(text)
+  }
+  renderer.keyInput.prependListener("keypress", listener)
+  return () => renderer.keyInput.off("keypress", listener)
+}
 
 function searchBindings(append: (input: string) => void, exit: () => void) {
   return [
-    ...SEARCH_KEYS.map((ch) => ({ key: ch, preventDefault: true, cmd: () => append(ch) })),
-    ...SEARCH_KEYS.filter((ch) => /[a-z]/.test(ch)).map((ch) => ({ key: `shift+${ch}`, preventDefault: true, cmd: () => append(ch.toUpperCase()) })),
-    ...Object.entries(SHIFTED_SYMBOL_BASES).map(([ch, base]) => ({ key: `shift+${base}`, preventDefault: true, cmd: () => append(ch) })),
-    { key: "space", preventDefault: true, cmd: () => append(" ") },
-    { key: "shift+space", preventDefault: true, cmd: () => append(" ") },
     { key: "backspace", preventDefault: true, cmd: () => append("\b") },
     { key: "escape", preventDefault: true, cmd: exit },
   ]
@@ -1865,7 +1891,7 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
     setPendingDelete(undefined)
   }
 
-  // Deleting is irreversible, so ctrl+x arms the row and a second ctrl+x (or y)
+  // Deleting is irreversible, so option+d arms the row and a second option+d (or y)
   // commits it. The arm survives pointer movement — edge-hover flicker must
   // not eat the confirm — and is cleared by the five-second timeout, n, Esc,
   // collapsing the section, or the delete itself.
@@ -2021,11 +2047,16 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
     disposeSearch?.()
     disposeSearch = undefined
     if (!searching()) return
-    disposeSearch = props.api.keymap.registerLayer({
+    const disposeLayer = props.api.keymap.registerLayer({
       mode: "base",
       priority: 20,
       bindings: searchBindings(appendQuery, () => setSearching(false)),
     })
+    const disposeCapture = captureSearchInput(props.api.renderer, appendQuery, () => Boolean(pendingDelete()))
+    disposeSearch = () => {
+      disposeCapture()
+      disposeLayer()
+    }
   })
 
   const openSidebarPreview = (entry: Entry) => preview.open(entry)
@@ -2491,11 +2522,16 @@ function HomeSessions(props: { api: TuiPluginApi } & PinProps) {
     disposeSearch?.()
     disposeSearch = undefined
     if (!searching()) return
-    disposeSearch = props.api.keymap.registerLayer({
+    const disposeLayer = props.api.keymap.registerLayer({
       mode: "base",
       priority: 20,
       bindings: searchBindings(appendQuery, () => setSearching(false)),
     })
+    const disposeCapture = captureSearchInput(props.api.renderer, appendQuery, () => Boolean(pendingDelete()))
+    disposeSearch = () => {
+      disposeCapture()
+      disposeLayer()
+    }
   })
 
   const hoveredEntry = createMemo(() => entries().find((entry) => entry.id === hovered()))

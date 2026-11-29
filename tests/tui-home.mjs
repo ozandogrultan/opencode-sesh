@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs"
 import { transformSync } from "@babel/core"
 import { createSignal } from "solid-js"
 import { RGBA } from "@opentui/core"
+import { TextareaRenderable } from "@opentui/core"
 import { createTestRenderer } from "@opentui/core/testing"
 import { registerCommaBindings } from "@opentui/keymap/addons"
 import { createDefaultOpenTuiKeymap } from "@opentui/keymap/opentui"
@@ -66,7 +67,7 @@ export function HomeFixture(props) {
     </box>
   )
 }
-export { searchBindings }
+export { searchBindings, captureSearchInput }
 `
 const { code } = transformSync(source + fixture, {
   filename: "tui-home.tsx",
@@ -82,7 +83,7 @@ const { code } = transformSync(source + fixture, {
     },
   } })],
 })
-const { HomeFixture, searchBindings } = await import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`)
+const { HomeFixture, searchBindings, captureSearchInput } = await import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`)
 
 const setup = await createTestRenderer({ width: 80, height: 24 })
 const [message, setMessage] = createSignal("first line\nsecond line\nthird line\nfourth line\nfifth line\nsixth line")
@@ -97,6 +98,7 @@ const layers = new Set()
 const [routeName, setRouteName] = createSignal("home")
 let subscriptions = 0
 const resizeListeners = setup.renderer.listenerCount("resize")
+const keypressListeners = setup.renderer.keyInput.listenerCount("keypress")
 let publish
 let pollDisposed = false
 const api = {
@@ -138,6 +140,8 @@ async function resize(width, height) {
 }
 
 function press(key) {
+  // Printable keys are captured from the keypress stream, the rest are keymap bindings.
+  if ([...key].length === 1) return setup.mockInput.pressKey(key)
   const binding = [...layers].sort((a, b) => b.priority - a.priority)
     .flatMap((layer) => layer.bindings).find((binding) => binding.key === key)
   assert.ok(binding, `no active binding for ${key}`)
@@ -306,6 +310,43 @@ try {
     await setup.flush()
   }
 
+  // An armed delete pauses search capture, so y/n still answer it.
+  await resize(80, 40)
+  await search()
+  for (const key of "Sess") press(key)
+  await setup.flush()
+  {
+    const lines = frame().split("\n")
+    const y = lines.findIndex((line) => line.includes("Session 0"))
+    await setup.mockMouse.moveTo(lines[y].indexOf("Session 0"), y)
+    await setup.flush()
+    press("alt+d")
+    await setup.flush()
+    await press("y")
+    await setup.flush()
+    assert.match(frame(), /Sess\b/, frame())
+    assert.doesNotMatch(frame(), /Sessy/, "y must not type into search while a delete is armed\n" + frame())
+    assert.ok([...layers].some((layer) => layer.bindings.some((binding) => binding.key === "y")), "the delete must stay armed for y")
+    let unhandled = 0
+    const onKey = (event) => { if (!event.defaultPrevented) unhandled++ }
+    setup.renderer.keyInput.on("keypress", onKey)
+    press("a")
+    setup.mockInput.pressKey("y", { shift: true })
+    press("y")
+    setup.renderer.keyInput.off("keypress", onKey)
+    await setup.flush()
+    assert.equal(unhandled, 1, "while armed only y reaches the keymap; other text is dropped, not leaked to the composer")
+    assert.doesNotMatch(frame(), /Sess[aY]/, "text typed while armed must not edit the query\n" + frame())
+  }
+  press("escape")
+  await setup.flush()
+  for (let i = 0; i < 4; i++) press("backspace")
+  press("escape")
+  await setup.mockMouse.moveTo(0, 0)
+  await resize(26, 40)
+  setMessage("hi")
+  await setup.flush()
+
   // Narrow list: a pinned directory marks the title once its column is hidden,
   // a long query shows its end, and the no-match notice fits.
   setPins({ sessions: [], directories: ["/project"] })
@@ -424,42 +465,97 @@ try {
 }
 assert.ok(pollDisposed, "home list must unsubscribe from polling")
 assert.equal(layers.size, 0, "home list must release its keyboard captures")
+assert.equal(setup.renderer.keyInput.listenerCount("keypress"), keypressListeners, "home list must release its keypress capture")
 assert.equal(setup.renderer.listenerCount("resize"), resizeListeners, "home list must remove its resize listener")
 
-// Search keys go through the real keymap matcher with OpenCode's comma
-// expander: it lowercases binding names and compares modifiers, so shifted
-// input must hit shift+ bindings, and a "," binding would fail to parse.
+// Search input is captured from the keypress stream ahead of the keymap and
+// the focused composer, so every layout, kitty's base-key reporting and the
+// unbindable comma all type. Escape/Backspace stay keymap bindings.
 for (const kittyKeyboard of [false, true]) {
   const keys = await createTestRenderer({ width: 20, height: 4, kittyKeyboard })
   try {
-    let query = ""
-    const keymap = createDefaultOpenTuiKeymap(keys.renderer)
+    const renderer = keys.renderer
+    const composer = new TextareaRenderable(renderer, { width: 18, height: 2 })
+    renderer.root.add(composer)
+    composer.focus()
+    const keymap = createDefaultOpenTuiKeymap(renderer)
     registerCommaBindings(keymap)
     const errors = []
     keymap.on("error", (error) => errors.push(error.message ?? String(error)))
-    keymap.registerLayer({
-      priority: 20,
-      bindings: searchBindings((input) => { query = input === "\b" ? query.slice(0, -1) : query + input }, () => {}),
-    })
+    const fired = []
+    let query = ""
+    let exited = 0
+    const append = (input) => { query = input === "\b" ? query.slice(0, -1) : query + input }
+    // Bindings a printable capture must never swallow or trigger.
+    const other = ["shift+a", "?", "shift+/", "ctrl+x", "super+x", "alt+d", "up", "return"].map((key) => ({ key, cmd: () => fired.push(key) }))
+    keymap.registerLayer({ priority: 20, bindings: [...searchBindings(append, () => exited++), ...other] })
     assert.deepEqual(errors, [], "every search binding must parse")
-    // Kitty terminals send a shifted symbol as its US-layout base key + shift.
-    const usBase = { "_": "-", "@": "2", "+": "=", ":": ";", "?": "/", "!": "1", "(": "9", ")": "0" }
-    const typed = "abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789 -_.@/+:?!()[]x"
-    const type = (ch) => {
-      if (/[A-Z]/.test(ch)) keys.mockInput.pressKey(ch.toLowerCase(), { shift: true })
-      else if (kittyKeyboard && usBase[ch]) keys.renderer.stdin.emit("data", Buffer.from(`\x1b[${usBase[ch].charCodeAt(0)}:${ch.charCodeAt(0)};2u`))
-      else keys.mockInput.pressKey(ch)
+    const send = async (text) => {
+      renderer.stdin.emit("data", Buffer.from(text))
+      await new Promise((resolve) => setTimeout(resolve, 5))
     }
-    for (const ch of typed) type(ch)
-    keys.mockInput.pressBackspace()
-    assert.equal(query, typed.slice(0, -1), `search must accept shifted keys (kitty: ${kittyKeyboard})`)
-    let unhandled = 0
-    const onKey = (event) => { if (!event.defaultPrevented) unhandled++ }
-    keys.renderer.keyInput.on("keypress", onKey)
-    type(",")
-    keys.renderer.keyInput.off("keypress", onKey)
-    assert.equal(query, typed.slice(0, -1), "a comma cannot be bound, so search must not capture it")
-    assert.equal(unhandled, 1, "an unbound comma must reach the composer")
+    const shiftedBase = { "_": "-", "@": "2", "+": "=", ":": ";", "?": "/", "!": "1", "(": "9", ")": "0", "{": "[", "}": "]", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7", "*": "8", "~": "`" }
+    const encode = (ch) => {
+      if (!kittyKeyboard || ch === " ") return ch
+      if (/[A-Z]/.test(ch)) return `\x1b[${ch.toLowerCase().charCodeAt(0)}:${ch.charCodeAt(0)};2u`
+      if (shiftedBase[ch]) return `\x1b[${shiftedBase[ch].charCodeAt(0)}:${ch.charCodeAt(0)};2u`
+      return `\x1b[${ch.charCodeAt(0)}u`
+    }
+    const typeAll = async (text) => { for (const ch of text) await send(encode(ch)) }
+    const typed = "abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789 -_.@/+:?!()[]{}#$%^&*~,é"
+    const label = `(kitty: ${kittyKeyboard})`
+
+    // Search inactive: typing reaches the composer.
+    await send("q")
+    assert.equal(composer.plainText, "q", "typing reaches the composer outside search " + label)
+
+    const dispose = captureSearchInput(renderer, append)
+    await typeAll(typed)
+    assert.equal(query, typed, "search must type every printable key " + label)
+    assert.equal(composer.plainText, "q", "search keys must not reach the composer " + label)
+    assert.deepEqual(fired, [], "search keys must not trigger other bindings " + label)
+
+    if (kittyKeyboard) {
+      await send("\x1b[223:63;2u")
+      assert.equal(query.slice(-1), "?", "a non-US base key (ß+shift) types the shifted symbol")
+      await send("\x1b[97;65u")
+      assert.equal(query.slice(-1), "A", "kitty Caps Lock types a capital")
+      await send("\x1b[97;66u")
+      assert.equal(query.slice(-1), "A", "kitty Caps Lock + Shift types the shifted letter")
+      await send("\x1b[97;1:3u")
+      assert.equal(query.slice(-1), "A", "a key release must not type")
+    }
+
+    // Control keys stay with the keymap and the composer.
+    query = ""
+    await send("\x1b[120;5u")
+    await send("\x1b[120;9u")
+    await send("\x1bd")
+    await send("\x1b[100;3u")
+    await send("\x1b[A")
+    await send("\r")
+    assert.deepEqual(fired, ["ctrl+x", "super+x", "alt+d", "alt+d", "up", "return"], "modified and navigation keys must reach the keymap " + label)
+    assert.equal(query, "", "modified and navigation keys must not type " + label)
+    await send("\x7f")
+    assert.equal(query, "", "backspace edits the query through the keymap layer " + label)
+    query = "abc"
+    await send("\x7f")
+    assert.equal(query, "ab", "backspace deletes through the keymap layer " + label)
+    await send("\x1b")
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    assert.equal(exited, 1, "escape exits through the keymap layer " + label)
+    await send("\x1b[200~pasted\x1b[201~")
+    assert.equal(query, "ab", "paste must not type into the query " + label)
+    assert.equal(composer.plainText, "qpasted", "paste still reaches the composer " + label)
+
+    // Disposing the capture restores normal keymap and composer input.
+    dispose()
+    fired.length = 0
+    await send(encode("A"))
+    assert.deepEqual(fired, ["shift+a"], "after search ends printable keys reach the keymap again " + label)
+    await send(encode("z"))
+    assert.equal(composer.plainText, "qpastedz", "typing reaches the composer after search ends " + label)
+    assert.equal(query, "ab", "a disposed capture must stop typing " + label)
   } finally {
     await keys.dispose()
   }

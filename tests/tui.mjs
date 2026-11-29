@@ -507,7 +507,8 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
   const previewKeys = [...source.matchAll(/key: "([^"]+)",\s*desc: "Preview session transcript"/g)]
   assert.equal(previewKeys.length, 3, "expected hover and sidebar navigation preview bindings")
   assert.ok(previewKeys.every((match) => match[1] === "alt+p"), "Sidebar preview uses Alt/Option-P without stealing Space")
-  assert.match(source, /key: "space", preventDefault: true, cmd: \(\) => append\(" "\)/)
+  assert.doesNotMatch(source, /key: "space"/, "no keymap layer may bind Space; search types it through captureSearchInput")
+  assert.match(source, /function captureSearchInput\(/)
 }
 
 // Home still floats pinned sessions. Within sidebar/picker directory groups,
