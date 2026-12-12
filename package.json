@@ -78,8 +78,8 @@
     "solid-js": ">=1.9.0"
   },
   "devDependencies": {
-    "@babel/core": "7.29.16",
-    "@babel/preset-typescript": "7.29.16",
+    "@babel/core": "7.29.17",
+    "@babel/preset-typescript": "7.29.17",
     "@commitlint/cli": "^21.2.2",
     "@commitlint/config-conventional": "^21.2.2",
     "@opencode/client": "2.4.3",
