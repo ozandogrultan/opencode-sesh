@@ -93,11 +93,14 @@ async function run(variant, wt, model, backend) {
     }
     if (!ready?.found) throw new Error("app not ready: " + JSON.stringify(events().filter((e) => e.type === "error")) + " exit " + JSON.stringify(exited))
     await sleep(500)
+    const first = drawn(term)
+    for (let i = 0; i < 100 && !events().some((e) => e.type === "repainted"); i++) await sleep(50)
+    await sleep(500)
     const start = drawn(term)
     if (!start) throw new Error("label not found on screen")
-    Object.assign(result, { layoutX: ready.hide.x, drawnX: start.x, width: ready.widthMethod, row: start.row })
+    Object.assign(result, { layoutX: ready.hide.x, firstX: first?.x, drawnX: start.x, shift: ready.hide.x - start.x, width: ready.widthMethod, row: start.row })
     const clicks = []
-    for (let offset = -8; offset <= 12; offset++) {
+    for (let offset = -4; offset <= 36; offset++) {
       const x = start.x + offset
       if (x < 0 || x >= COLS) continue
       const seen = events().filter((e) => e.type === "mouse" && e.action === "down").length
@@ -135,11 +138,11 @@ for (const backend of backends)
       for (const model of models) {
         const result = await run(variant, wt, model, backend)
         results.push(result)
-        console.log(result.name, result.error ?? "layout=" + result.layoutX + " drawn=" + result.drawnX + " toggles=" + result.toggles + " offset=" + result.offset)
+        console.log(result.name, result.error ?? "layout=" + result.layoutX + " first=" + result.firstX + " drawn=" + result.drawnX + " toggles=" + result.toggles + " offset=" + result.offset)
       }
 
-const columns = ["backend", "variant", "WT_SESSION", "model", "widthMethod", "layoutX", "drawnX", "toggles", "offset", "lost", "shifted"]
-const table = results.map((r) => [r.backend, r.variant, r.wt ? "set" : "unset", r.model, r.width, r.layoutX, r.drawnX, r.error ?? r.toggles, r.offset, r.lost, r.shifted])
+const columns = ["backend", "variant", "WT_SESSION", "model", "widthMethod", "layoutX", "firstPaintX", "drawnX", "shift", "toggles", "offset", "lost", "shifted"]
+const table = results.map((r) => [r.backend, r.variant, r.wt ? "set" : "unset", r.model, r.width, r.layoutX, r.firstX, r.drawnX, r.shift, r.error ?? r.toggles, r.offset, r.lost, r.shifted])
 const summary = ["platform " + process.platform + " " + (require("node:os").release()), "| " + columns.join(" | ") + " |", "|" + columns.map(() => "---").join("|") + "|", ...table.map((row) => "| " + row.join(" | ") + " |")].join("\n")
 console.log("\n" + summary)
 writeFileSync(join(out, "summary.md"), summary + "\n")

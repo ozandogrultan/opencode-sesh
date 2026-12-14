@@ -70,6 +70,7 @@ const element = (tag, props, ...children) => {
   return node
 }
 const line = VARIANTS[process.env.SESH_REPRO_VARIANT]
+let panes
 await render(() => {
   // Host layout approximates OpenCode's session view: transcript, then a 42-column sidebar.
   const transcript = element("box", { flexGrow: 1, flexShrink: 1, flexDirection: "column", paddingLeft: 2 },
@@ -80,6 +81,7 @@ await render(() => {
   slots.find((slot) => slot.append === "app").render()
   const section = slots.find((slot) => slot.append === "sidebar.content")
   insert(content, section.render({ sessionID: "ses_repro0" }))
+  panes = { transcript, sidebar }
   return element("box", { flexDirection: "row", width: "100%", height: "100%" }, transcript, sidebar)
 }, renderer)
 
@@ -120,5 +122,14 @@ const report = () => {
     hide: node && { x: node.screenX, y: node.screenY, width: node.width },
     owners,
   })
+  // Change every cell of each row in one frame, as a theme change or session
+  // switch does, so the header is re-sent together with the transcript.
+  setTimeout(() => {
+    setProp(panes.transcript, "backgroundColor", RGBA.fromHex("#101830"))
+    for (const text of panes.transcript.getChildren()) setProp(text, "fg", RGBA.fromHex("#ffcc88"))
+    setProp(panes.sidebar, "backgroundColor", RGBA.fromHex("#302030"))
+    renderer.requestRender()
+    setTimeout(() => log({ type: "repainted" }), 300)
+  }, 700)
 }
 report()
