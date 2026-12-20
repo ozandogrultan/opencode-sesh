@@ -74,11 +74,23 @@ the same store read-only through `bun:sqlite`. OpenCode discovers the tool from 
 global config directory's `plugins/`. Keep its SQL column names in sync with
 the schema below. Keystrokes never touch the database:
 
-- `--refresh` (expensive): bulk-reads session metadata and per-session text
-  parts, validates the persistent extraction cache
+- `--refresh` reads session metadata and message statistics. The worker adds
+  `--refresh-only` to skip rendering and leave one-shot notices for fzf.
+  A fresh snapshot can be reused when the picker-local `input-manifest`
+  matches the database and cache paths, metadata, message statistics, pins,
+  scope, limit and archive setting. `snapshot.published` must still be a hard
+  link to the snapshot, and neither the snapshot nor the extraction store
+  may be newer than the manifest. Without hard links, refresh rebuilds.
+  A failed statistics query keeps the last snapshot for display but blocks
+  dispatch until the next successful scan.
+- A rebuild validates the persistent extraction cache
   (`$SESH_CACHE_DIR/extractions/<ses_*.json>`) against `time_updated`,
   message count and the latest message timestamp, re-extracts only changed sessions,
   prunes vanished ones, and atomically publishes `STATE_DIR/snapshot.jsonl`.
+  Records are staged under `extractions/.batch.<pid>.<random>` and renamed
+  in batches, atomically per file. Refresh only reclaims owned batch directories
+  older than an hour whose local writer PID is gone. Keep unmarked legacy
+  files and live writers intact. Publish the manifest last.
   Extraction reads user `data.text` and assistant `data.content` text entries,
   ordered by message `seq`, through files, never argv (no ARG_MAX limit); if
   any session fails, the published status is `stale` and that session stays
@@ -355,6 +367,10 @@ clear a dialog (`forkEntry` checks `alive`).
   `tests/tui.mjs` extracts and evaluates as the data layer.
 
 ## Verifying
+
+- `bun tests/bench-search.mjs --terminal` — isolated cold refresh, warm
+  refresh, worker and query timings. Omit `--terminal` for TUI indexing and
+  filtering. These benchmarks run separately from the regression suite.
 
 - `bun run test` — fixture-DB regression suite, hermetic via `SESH_*` overrides.
 - `bun run test:changelog` — release-tooling regressions; builds its own git

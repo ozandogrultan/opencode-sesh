@@ -111,7 +111,7 @@ case "$MODE" in
       serving=$(request_number)
       case "$serving" in ''|*[!0-9]*) serving=0;; esac
       set -m
-      "$LIST" --refresh --wait-lock 3 --state-dir "$STATE_DIR" >/dev/null &
+      "$LIST" --refresh --refresh-only --wait-lock 3 --state-dir "$STATE_DIR" >/dev/null &
       scan_pid=$!
       set +m
       atomic_text "$STATE_DIR/worker-scan.pid" "$scan_pid"

@@ -682,6 +682,239 @@ printf 'stale: transcript extraction incomplete; refresh to retry\n' > "$wait_st
 printf 'stale: refresh worker scan failed\n' > "$wait_state/status"
 if "$worker" wait --state-dir "$wait_state" --target 1 --timeout 1; then echo 'failed scan accepted' >&2; exit 1; fi
 
+# 31b. Unchanged refreshes reuse the published snapshot.
+add_session 'ses_fpa' "$one" 'FP alpha' 2300000000000 2300000000000
+add_part 'ses_fpa' 'msg_fpa' 'user' 'text' 'fp alpha body' 2300000000000
+add_session 'ses_fpb' "$two" 'FP beta' 1650000000000 1650000000000
+add_part 'ses_fpb' 'msg_fpb' 'user' 'text' 'fp beta body' 1650000000000
+fp="$fixture/fp-state"
+fp_inode() { stat -c %i "$fp/snapshot.jsonl" 2>/dev/null || stat -f %i "$fp/snapshot.jsonl"; }
+"$list" --refresh --state-dir "$fp" > /dev/null
+ino=$(fp_inode)
+[ -f "$fp/input-manifest" ]
+[ "$fp/snapshot.jsonl" -ef "$fp/snapshot.published" ]
+"$list" --refresh --state-dir "$fp" > "$fixture/fp.tsv"
+[ "$(fp_inode)" = "$ino" ]
+grep -Fq 'FP alpha' "$fixture/fp.tsv"
+[ "$(cat "$fp/status")" = fresh ]
+# --refresh-only renders nothing and leaves one-shot notices alone.
+printf '%s' 'keep me' > "$fp/action-notice"
+[ -z "$("$list" --refresh --refresh-only --state-dir "$fp")" ]
+[ -f "$fp/action-notice" ]; rm -f "$fp/action-notice"
+[ "$(fp_inode)" = "$ino" ]
+# An in-place edit preserves the inode but invalidates the snapshot.
+: > "$fp/snapshot.jsonl"
+touch -t 203001010000 "$fp/snapshot.jsonl"
+"$list" --refresh --state-dir "$fp" > "$fixture/fp.tsv"
+grep -Fq 'FP alpha' "$fixture/fp.tsv"
+ino=$(fp_inode)
+# Pins at the same limit rebuild the ranking.
+"$pins" toggle-session ses_fpb >/dev/null
+"$list" --refresh --state-dir "$fp" > /dev/null
+[ "$(fp_inode)" != "$ino" ]
+"$SESH_JQ" -s -e '.[0].sessionId == "ses_fpb"' "$fp/snapshot.jsonl" >/dev/null
+"$pins" toggle-session ses_fpb >/dev/null
+"$list" --refresh --state-dir "$fp" > /dev/null
+"$list" --refresh --state-dir "$fp" > /dev/null
+ino=$(fp_inode)
+# A message-only change (session row untouched) rebuilds.
+add_part 'ses_fpa' 'msg_fp1' 'user' 'text' 'fastpathuniqueword' 1700000150000
+"$list" --refresh --state-dir "$fp" > /dev/null
+[ "$(fp_inode)" != "$ino" ]
+"$list" --state-dir "$fp" --query fastpathuniqueword | grep -Fq 'FP alpha'
+"$list" --refresh --state-dir "$fp" > /dev/null
+ino=$(fp_inode)
+# Missing or mutated extraction caches rebuild.
+rm -f "$SESH_CACHE_DIR/extractions/ses_fpb.json"
+"$list" --refresh --state-dir "$fp" > /dev/null
+[ -f "$SESH_CACHE_DIR/extractions/ses_fpb.json" ]
+[ "$(fp_inode)" != "$ino" ]
+"$list" --refresh --state-dir "$fp" > /dev/null
+ino=$(fp_inode)
+"$SESH_JQ" -c '.fulltextLower = "mutatedcachetext"' "$SESH_CACHE_DIR/extractions/ses_fpb.json" > "$fixture/mut.json"
+mv "$fixture/mut.json" "$SESH_CACHE_DIR/extractions/ses_fpb.json"
+touch -t 203001010000 "$SESH_CACHE_DIR/extractions/ses_fpb.json"
+"$list" --refresh --state-dir "$fp" > /dev/null
+[ "$(fp_inode)" != "$ino" ]
+touch -t 200001010000 "$SESH_CACHE_DIR/extractions/ses_fpb.json"
+"$list" --state-dir "$fp" --query mutatedcachetext | grep -Fq 'FP beta'
+# A failed stats query leaves the last snapshot in place and forces a retry.
+"$list" --refresh --state-dir "$fp" > /dev/null
+"$list" --refresh --state-dir "$fp" > /dev/null
+ino=$(fp_inode)
+cat > "$fixture/fail-stats.sh" <<'FAILSQL'
+#!/bin/bash
+case "$*" in *"GROUP BY session_id"*) exit 1;; esac
+exec "$REAL_SQLITE" "$@"
+FAILSQL
+chmod +x "$fixture/fail-stats.sh"
+if REAL_SQLITE=$SESH_SQLITE SESH_SQLITE="$fixture/fail-stats.sh" "$list" --refresh --state-dir "$fp" >/dev/null 2>&1; then echo 'failed stats query succeeded' >&2; exit 1; fi
+[ "$(fp_inode)" = "$ino" ]
+case "$(cat "$fp/status")" in stale:*) ;; *) echo 'failed stats left a fresh status' >&2; exit 1;; esac
+"$list" --refresh --state-dir "$fp" > /dev/null
+[ "$(cat "$fp/status")" = fresh ]
+[ -f "$fp/input-manifest" ]
+[ "$(fp_inode)" != "$ino" ]
+# The worker asks for a render-free scan.
+cat > "$fixture/stub-list.sh" <<'STUB'
+#!/bin/bash
+printf '%s\n' "$*" >> "$STUB_LOG"
+STUB
+chmod +x "$fixture/stub-list.sh"
+stub_state="$fixture/stub-state"
+"$worker" init --state-dir "$stub_state"
+STUB_LOG="$fixture/stub.log" SESH_LIST="$fixture/stub-list.sh" "$worker" worker --state-dir "$stub_state" & stub_pid=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$fixture/stub.log" ] && break; sleep 0.5; done
+kill "$stub_pid" 2>/dev/null || true; wait "$stub_pid" 2>/dev/null || true
+grep -Fq -e '--refresh --refresh-only' "$fixture/stub.log"
+sqlite3 "$SESH_DB" "DELETE FROM fixture_part WHERE session_id IN ('ses_fpa','ses_fpb'); DELETE FROM fixture_message WHERE session_id IN ('ses_fpa','ses_fpb'); DELETE FROM session_v2 WHERE id IN ('ses_fpa','ses_fpb');"
+
+# 31c. Cold extraction spans multiple SQL chunks and batches file renames.
+bt="$fixture/batch"; mkdir -p "$bt/bin"
+bt_db="$bt/opencode.db"; bt_n=415
+sqlite3 "$bt_db" < "$PACKAGE_DIR/tests/fixture-v2.sql"
+{
+  echo 'BEGIN;'
+  for ((i = 1; i <= bt_n; i++)); do
+    printf "INSERT INTO session_v2 (id, directory, title, time_created, time_updated, time_archived) VALUES ('ses_batch%d', '%s', 'Batch %d', %d, %d, NULL);\n" "$i" "$one" "$i" "$((1700000000000 + i))" "$((1700000000000 + i))"
+    printf "INSERT INTO fixture_message (id, session_id, time_created, time_updated, data) VALUES ('msg_batch%d', 'ses_batch%d', %d, %d, '{\"role\":\"user\"}');\n" "$i" "$i" "$((1700000000000 + i))" "$((1700000000000 + i))"
+    printf "INSERT INTO fixture_part (id, message_id, session_id, time_created, time_updated, data) VALUES ('p-batch%d', 'msg_batch%d', 'ses_batch%d', %d, %d, '{\"type\":\"text\",\"text\":\"batchword%d body\"}');\n" "$i" "$i" "$i" "$((1700000000000 + i))" "$((1700000000000 + i))" "$i"
+  done
+  echo 'COMMIT;'
+} | sqlite3 "$bt_db"
+bt_real_mv=$(command -v mv)
+export BT_DIR="$bt" BT_REAL_MV="$bt_real_mv"
+cat > "$bt/bin/mv" <<'MVWRAP'
+#!/bin/bash
+printf 'mv\n' >> "$BT_DIR/mv.log"
+pub=0
+for a in "$@"; do case "$a" in "$BT_DIR/cache/extractions"|"$BT_DIR/cache/extractions/") pub=1;; esac; done
+if [ "$pub" = 1 ] && [ -n "${BT_GATE:-}" ]; then
+  : > "$BT_DIR/gate-reached"
+  for _ in $(seq 150); do [ -e "$BT_DIR/gate-release" ] && break; sleep 0.1; done
+fi
+if [ "$pub" = 1 ] && [ -e "$BT_DIR/fail-publish" ]; then exit 1; fi
+exec "$BT_REAL_MV" "$@"
+MVWRAP
+chmod +x "$bt/bin/mv"
+bt_ext="$bt/cache/extractions"
+bt_list() { SESH_DB="$bt_db" SESH_CACHE_DIR="$bt/cache" PATH="$bt/bin:$PATH" "$list" --refresh --state-dir "$1" >/dev/null; }
+bt_cache_count() { find "$bt_ext" -maxdepth 1 -name 'ses_batch*.json' 2>/dev/null | wc -l | tr -d ' '; }
+
+# Fail the first rename. Staged records must be cleaned up on exit.
+touch "$bt/fail-publish"; : > "$bt/mv.log"
+if bt_list "$bt/s-fail" 2>/dev/null; then echo 'failed batch publication succeeded' >&2; exit 1; fi
+[ "$(bt_cache_count)" = 0 ] || { echo "partial cache after failed publication: $(bt_cache_count)" >&2; exit 1; }
+[ -z "$(find "$bt_ext" -maxdepth 1 \( -name '.batch.*' -o -name '*.json.??????' \) -print -quit 2>/dev/null)" ] || { echo 'staging leftovers after failure' >&2; exit 1; }
+grep -Fq 'cache publication failed' "$bt/s-fail/status"
+[ ! -e "$bt/s-fail/input-manifest" ]
+rm -f "$bt/fail-publish"
+
+# Successful retry: few mv calls, correct records, private modes.
+: > "$bt/mv.log"
+bt_list "$bt/s-cold"
+bt_mvs=$(wc -l < "$bt/mv.log" | tr -d ' ')
+[ "$bt_mvs" -lt 30 ] || { echo "cold refresh made $bt_mvs mv calls (expected < 30)" >&2; exit 1; }
+[ "$(cat "$bt/s-cold/status")" = fresh ]
+[ "$(bt_cache_count)" = "$bt_n" ] || { echo "expected $bt_n caches, found $(bt_cache_count)" >&2; exit 1; }
+"$SESH_JQ" -s -e --argjson n "$bt_n" 'length == $n and all(.[]; .cacheSchema == 3 and .cacheSession == .sessionId and .cacheParts == 1 and (.fulltextLower | test("batchword[0-9]+ body")) and .source == "opencode" and .title != "")' "$bt_ext"/ses_batch*.json >/dev/null
+"$SESH_JQ" -e '.sessionId == "ses_batch415" and (.fulltextLower | contains("batchword415 body")) and .cwd == $d' --arg d "$one" "$bt_ext/ses_batch415.json" >/dev/null
+[ -z "$(find "$bt_ext" -maxdepth 1 -name 'ses_batch*.json' ! -perm 600 -print -quit)" ] || { echo 'cache file not mode 600' >&2; exit 1; }
+[ "$(mode "$bt_ext")" = 700 ]
+[ -z "$(find "$bt_ext" -maxdepth 1 -name '.batch.*' -print -quit)" ]
+"$SESH_JQ" -s -e --argjson n "$bt_n" 'length == $n' "$bt/s-cold/snapshot.jsonl" >/dev/null
+
+# Warm refresh from a fresh state dir reuses every cache untouched.
+bt_before=$(cd "$bt_ext" && ls -li ses_batch*.json | cksum)
+: > "$bt/mv.log"
+bt_list "$bt/s-warm"
+bt_after=$(cd "$bt_ext" && ls -li ses_batch*.json | cksum)
+[ "$bt_before" = "$bt_after" ] || { echo 'warm refresh rewrote caches' >&2; exit 1; }
+[ "$(wc -l < "$bt/mv.log" | tr -d ' ')" -lt 30 ]
+
+# 31d. Concurrency, interruption, escaping, ln fallback and orphan cleanup.
+bt_total=$((bt_n + 1))
+rt_json=$("$SESH_JQ" -cn '{type:"text",text:"a\tb\nc\\d ünï 日本語 🙂 e\"q"}')
+sqlite3 "$bt_db" "INSERT INTO session_v2 (id, directory, title, time_created, time_updated, time_archived) VALUES ('ses_batchrt', '$one', 'Round trip', 1700000999000, 1700000999000, NULL);
+  INSERT INTO fixture_message (id, session_id, time_created, time_updated, data) VALUES ('msg_batchrt', 'ses_batchrt', 1700000999000, 1700000999000, '{\"role\":\"user\"}');
+  INSERT INTO fixture_part (id, message_id, session_id, time_created, time_updated, data) VALUES ('p-batchrt', 'msg_batchrt', 'ses_batchrt', 1700000999000, 1700000999000, '$rt_json');"
+bt_no_batch() { [ -z "$(find "$bt_ext" -maxdepth 1 -name '.batch.*' -print -quit 2>/dev/null)" ]; }
+
+# Two pickers with separate state dirs publish into one cache; picker A is held
+# at its publish rename while B completes, then A overwrites with equal data.
+rm -rf "$bt/cache" "$bt/gate-reached" "$bt/gate-release"
+BT_GATE=1 SESH_DB="$bt_db" SESH_CACHE_DIR="$bt/cache" PATH="$bt/bin:$PATH" "$list" --refresh --state-dir "$bt/s-a" >/dev/null 2>&1 & bt_a=$!
+for _ in $(seq 100); do [ -e "$bt/gate-reached" ] && break; sleep 0.1; done
+[ -e "$bt/gate-reached" ] || { echo 'picker A never reached publication' >&2; kill "$bt_a" 2>/dev/null; exit 1; }
+bt_list "$bt/s-b"
+[ "$(bt_cache_count)" = "$bt_total" ]
+: > "$bt/gate-release"
+wait "$bt_a" || { echo 'gated picker failed after overlap' >&2; exit 1; }
+rm -f "$bt/gate-reached" "$bt/gate-release"
+[ "$(cat "$bt/s-a/status")" = fresh ]
+[ "$(cat "$bt/s-b/status")" = fresh ]
+[ "$(bt_cache_count)" = "$bt_total" ]
+bt_no_batch
+cmp "$bt/s-a/snapshot.jsonl" "$bt/s-b/snapshot.jsonl"
+"$SESH_JQ" -s -e --argjson n "$bt_total" 'length == $n and all(.[]; .cacheSchema == 3 and .cacheParts == 1)' "$bt_ext"/ses_batch*.json >/dev/null
+[ -z "$(find "$bt_ext" -maxdepth 1 -name 'ses_batch*.json' ! -perm 600 -print -quit)" ]
+
+# Tabs, newlines, backslashes, quotes and unicode survive the awk staging.
+[ "$(wc -l < "$bt_ext/ses_batchrt.json" | tr -d ' ')" = 1 ]
+"$SESH_JQ" -e '.fulltextLower == "round trip a\tb\nc\\d ünï 日本語 🙂 e\"q" and .title == "Round trip" and .sessionId == "ses_batchrt"' "$bt_ext/ses_batchrt.json" >/dev/null
+
+# TERM while the publish rename is in flight: nothing is published, staging and
+# the lock are cleaned up, the last snapshot survives, and a retry succeeds.
+cp "$bt/s-a/snapshot.jsonl" "$bt/snap-before-term"
+rm -rf "$bt/cache"
+touch "$bt/fail-publish"
+BT_GATE=1 SESH_DB="$bt_db" SESH_CACHE_DIR="$bt/cache" PATH="$bt/bin:$PATH" "$list" --refresh --state-dir "$bt/s-a" >/dev/null 2>&1 & bt_t=$!
+for _ in $(seq 100); do [ -e "$bt/gate-reached" ] && break; sleep 0.1; done
+[ -e "$bt/gate-reached" ] || { echo 'term picker never reached publication' >&2; kill "$bt_t" 2>/dev/null; exit 1; }
+kill -TERM "$bt_t"
+: > "$bt/gate-release"
+bt_rc=0
+wait "$bt_t" || bt_rc=$?
+[ "$bt_rc" = 130 ] || { echo "expected TERM trap exit 130, got $bt_rc" >&2; exit 1; }
+rm -f "$bt/fail-publish" "$bt/gate-reached" "$bt/gate-release"
+[ "$(bt_cache_count)" = 0 ]
+bt_no_batch
+[ ! -e "$bt/s-a/refresh.lock" ]
+[ ! -e "$bt/s-a/input-manifest" ]
+cmp "$bt/s-a/snapshot.jsonl" "$bt/snap-before-term"
+bt_list "$bt/s-a"
+[ "$(cat "$bt/s-a/status")" = fresh ]
+[ "$(bt_cache_count)" = "$bt_total" ]
+[ -f "$bt/s-a/input-manifest" ]
+
+# A failing hard link only costs the fast path; the next scan rebuilds and publishes it.
+mkdir "$bt/lnfail"; printf '#!/bin/sh\nexit 1\n' > "$bt/lnfail/ln"; chmod +x "$bt/lnfail/ln"
+SESH_DB="$bt_db" SESH_CACHE_DIR="$bt/cache" PATH="$bt/lnfail:$PATH" "$list" --refresh --state-dir "$bt/s-ln" >/dev/null
+[ "$(cat "$bt/s-ln/status")" = fresh ]
+[ ! -e "$bt/s-ln/input-manifest" ]
+[ ! -e "$bt/s-ln/snapshot.published" ]
+"$SESH_JQ" -s -e --argjson n "$bt_total" 'length == $n' "$bt/s-ln/snapshot.jsonl" >/dev/null
+bt_list "$bt/s-ln"
+[ -f "$bt/s-ln/input-manifest" ]
+[ "$bt/s-ln/snapshot.jsonl" -ef "$bt/s-ln/snapshot.published" ]
+
+# Only aged batch directories owned by a dead picker are reaped.
+bt_old=200001010000
+mkdir -p "$bt_ext/.batch.99999999.aaaaaa" "$bt_ext/.batch.99999997.bbbbbb" "$bt_ext/.batch.$$.cccccc" \
+  "$bt_ext/.batch.unknown" "$bt_ext/.batch.99999999.short" "$bt/orphan-target"
+printf '{}\n' > "$bt_ext/.batch.99999999.aaaaaa/ses_orphan.json"
+printf 'keep\n' > "$bt/orphan-target/marker"
+ln -s "$bt/orphan-target" "$bt_ext/.batch.99999999.dddddd"
+for d in .batch.99999999.aaaaaa .batch.$$.cccccc .batch.unknown .batch.99999999.short; do touch -t "$bt_old" "$bt_ext/$d"; done
+touch -h -t "$bt_old" "$bt_ext/.batch.99999999.dddddd"
+bt_list "$bt/s-orphan"
+[ ! -e "$bt_ext/.batch.99999999.aaaaaa" ] || { echo 'aged dead-pid batch was not reaped' >&2; exit 1; }
+for d in .batch.99999997.bbbbbb .batch.$$.cccccc .batch.unknown .batch.99999999.short; do
+  [ -d "$bt_ext/$d" ] || { echo "$d was removed" >&2; exit 1; }
+done
+[ -L "$bt_ext/.batch.99999999.dddddd" ] && [ -f "$bt/orphan-target/marker" ] || { echo 'batch symlink or its target was touched' >&2; exit 1; }
+rm -rf "$bt_ext"/.batch.* "$bt/orphan-target"
+
 # 32. Dead locks are never reclaimed, including by simultaneous contenders.
 cp "$SESH_PINS_FILE" "$fixture/pins-before-lock.json"
 mkdir "$SESH_PINS_FILE.lock" "$rank_state/refresh.lock"
