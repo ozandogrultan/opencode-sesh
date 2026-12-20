@@ -70,7 +70,21 @@ query() { "$SQLITE_BIN" -json -readonly "$DB_PATH" "$1"; }
 JQ_BIN=${SESH_JQ:-$(command -v jq || true)}
 [ -n "$JQ_BIN" ] || { echo 'sesh: jq is required' >&2; exit 1; }
 
-CANDIDATES=$(query "SELECT id, directory, title, time_updated AS updated FROM session_v2 WHERE time_updated < $CUTOFF AND COALESCE(time_archived, 0) = 0 AND COALESCE(parent_id, '') = '' ORDER BY time_updated ASC;")
+# A stale session row can hide recent work: skip sessions with a recent own
+# message, or a direct child session updated (or with a message) since the cutoff.
+# Each message lookup uses the (session_id, seq) index; children are scanned once.
+CANDIDATES=$(query "WITH recent_parents AS (
+  SELECT DISTINCT c.parent_id AS id FROM session_v2 c
+  WHERE COALESCE(c.parent_id, '') <> ''
+    AND (c.time_updated >= $CUTOFF
+      OR EXISTS (SELECT 1 FROM session_message cm WHERE cm.session_id = c.id AND cm.time_updated >= $CUTOFF))
+)
+SELECT s.id AS id, s.directory AS directory, s.title AS title, s.time_updated AS updated
+FROM session_v2 s
+WHERE s.time_updated < $CUTOFF AND COALESCE(s.time_archived, 0) = 0 AND COALESCE(s.parent_id, '') = ''
+  AND NOT EXISTS (SELECT 1 FROM session_message m WHERE m.session_id = s.id AND m.time_updated >= $CUTOFF)
+  AND s.id NOT IN (SELECT id FROM recent_parents)
+ORDER BY s.time_updated ASC;")
 # sqlite3 -json prints nothing (not []) when no rows match.
 [ -n "$CANDIDATES" ] || CANDIDATES='[]'
 PINS=$("$SCRIPT_DIR/sesh-pins.sh" read) || { echo 'sesh: refusing prune: pins protection unavailable' >&2; exit 1; }
@@ -131,16 +145,57 @@ if [ "$assume_yes" = 0 ]; then
 fi
 
 command -v "$OPENCODE_BIN" >/dev/null 2>&1 || { echo 'sesh: opencode executable is unavailable for deletes.' >&2; exit 1; }
+
+# Recheck each confirmed id just before deletion. A failed check aborts the batch.
+still_eligible() {
+  local id=$1 expected=$2 row fresh_pins
+  fresh_pins=$("$SCRIPT_DIR/sesh-pins.sh" read 2>/dev/null) || { echo 'pins unavailable'; return 1; }
+  row=$(query "SELECT directory, time_updated AS updated, COALESCE(time_archived, 0) AS archived, COALESCE(parent_id, '') AS parent,
+    (EXISTS (SELECT 1 FROM session_message m WHERE m.session_id = '$id' AND m.time_updated >= $CUTOFF)
+      OR EXISTS (SELECT 1 FROM session_v2 c WHERE c.parent_id = '$id' AND (c.time_updated >= $CUTOFF
+        OR EXISTS (SELECT 1 FROM session_message cm WHERE cm.session_id = c.id AND cm.time_updated >= $CUTOFF)))) AS active
+    FROM session_v2 WHERE id = '$id';" 2>/dev/null) || { echo 'could not re-read'; return 1; }
+  [ -n "$row" ] || { echo 'no longer present'; return; }
+  local reason waiting
+  reason=$(printf '%s' "$row" | "$JQ_BIN" -r --argjson exp "$expected" --argjson cutoff "$CUTOFF" \
+    --arg id "$id" --slurpfile pins <(printf '%s' "$fresh_pins") '
+    .[0] as $r
+    | if $r.updated != $exp or $r.updated >= $cutoff then "updated since scan"
+      elif $r.archived != 0 then "archived since scan"
+      elif $r.parent != "" then "has a parent"
+      elif $r.active != 0 then "recent activity since scan"
+      elif ([$pins[0].sessions[]] | index($id)) != null then "pinned since scan"
+      elif ([$pins[0].directories[]] | index($r.directory)) != null then "directory pinned since scan"
+      else empty end' 2>/dev/null) || { echo 'could not validate'; return 1; }
+  [ -z "$reason" ] || { echo "$reason"; return; }
+  waiting=$(bash "$SCRIPT_DIR/sesh-waiting.sh" --json --session "$id" 2>/dev/null | "$JQ_BIN" -er '
+    if type == "array" and all(.[]; (.id | type) == "string") then length else error("invalid") end' 2>/dev/null) \
+    || { echo 'could not check waiting state'; return 1; }
+  [ "$waiting" = 0 ] || echo 'waiting on you'
+}
+
 failed=0
 done_count=0
-while IFS= read -r id; do
-  [[ "$id" =~ ^ses_[A-Za-z0-9]+$ ]] || { echo "Refusing: unexpected session id shape." >&2; exit 1; }
-  if "$OPENCODE_BIN" session delete "$id" >/dev/null 2>&1; then
+skipped=0
+while IFS=$'\t' read -r id expected; do
+  [[ "$id" =~ ^ses_[A-Za-z0-9]+$ ]] || { echo "Refusing: unexpected session id shape; deleted $done_count session(s) before stopping." >&2; exit 1; }
+  [[ "$expected" =~ ^[0-9]+$ ]] || { echo "Refusing: unexpected timestamp shape; deleted $done_count session(s) before stopping." >&2; exit 1; }
+  if ! reason=$(still_eligible "$id" "$expected"); then
+    echo "Refusing to continue prune at $id: $reason; deleted $done_count session(s) before stopping." >&2
+    exit 1
+  fi
+  if [ -n "$reason" ]; then
+    echo "Skipped $id: $reason." >&2
+    skipped=$((skipped + 1))
+    continue
+  fi
+  if "$OPENCODE_BIN" session delete "$id" </dev/null >/dev/null 2>&1; then
     done_count=$((done_count + 1))
   else
     echo "Could not delete $id." >&2
     failed=$((failed + 1))
   fi
-done < <(printf '%s' "$ELIGIBLE" | "$JQ_BIN" -r '.[].id')
+done < <(printf '%s' "$ELIGIBLE" | "$JQ_BIN" -r '.[] | "\(.id)\t\(.updated)"')
 echo "Deleted $done_count session(s) older than $older_than."
+[ "$skipped" = 0 ] || echo "Skipped $skipped session(s) that changed since the scan." >&2
 [ "$failed" = 0 ] || exit 1

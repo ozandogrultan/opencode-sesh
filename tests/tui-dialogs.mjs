@@ -888,4 +888,52 @@ await check("picker menu remains usable in host modal mode", async () => {
   } finally { harness.close() }
 })
 
+await check("an errored session list is a load failure, not an empty list", async () => {
+  const harness = await createHarness({ width: 80, height: 24, sessions, source })
+  try {
+    harness.api.client.experimental.session.list = async () => ({ error: { message: "backend down" } })
+    harness.run("sesh")
+    for (let i = 0; i < 20 && !harness.toasts.length; i++) await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.equal(harness.toasts.at(-1).message, "Could not load sessions: backend down")
+    harness.toasts.length = 0
+    let calls = 0
+    harness.api.client.experimental.session.list = async () => (++calls === 1 ? { data: sessions, cursor: { next: "page2" } } : { error: { message: "page 2 failed" } })
+    harness.run("sesh")
+    for (let i = 0; i < 20 && !harness.toasts.length; i++) await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.equal(harness.toasts.at(-1).message, "Could not load sessions: page 2 failed", "a partial list is not shown")
+    harness.toasts.length = 0
+    harness.api.client.experimental.session.list = async () => ({ data: { bogus: true } })
+    harness.run("sesh")
+    for (let i = 0; i < 20 && !harness.toasts.length; i++) await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.match(harness.toasts.at(-1).message, /^Could not load sessions/)
+  } finally { harness.close() }
+})
+
+for (const view of ["home", "sidebar", "picker"]) {
+  await check(`${view} delete followed by a failed refresh is reported as deleted, not as a delete failure`, async () => {
+    const harness = await createHarness({ width: 80, height: 24, sessions, source })
+    try {
+      const frame = view === "picker" ? await harness.show(await harness.command("sesh"), 78) : await harness[view]()
+      const first = rowAt(frame, "Session number 0")
+      await harness.setup.mockMouse.moveTo(first.x, first.y)
+      await harness.setup.flush()
+      const deleteSession = harness.api.client.session.delete
+      harness.api.client.session.delete = async (args) => {
+        const result = await deleteSession(args)
+        harness.api.client.experimental.session.list = async () => ({ error: { message: "list timeout" } })
+        return result
+      }
+      harness.press("alt+d")
+      harness.press("alt+d")
+      await settle(150)
+      await harness.setup.flush()
+      const message = harness.toasts.at(-1)?.message ?? ""
+      assert.match(message, /^Deleted "Session number 0.*", but could not refresh the list: list timeout$/, message)
+      assert.ok(!harness.toasts.some((toast) => /Could not delete/.test(toast.message)))
+      assert.ok(!harness.setup.captureCharFrame().includes("Session number 0 "), "the deleted row is gone")
+      if (view !== "picker") assert.deepEqual(harness.forgotten, [sessions[0].id], "the poll is told to suppress the deleted row")
+    } finally { harness.close() }
+  })
+}
+
 process.exit(failures.length ? 1 : 0)

@@ -19,17 +19,23 @@
 # runs), so message payloads are scanned only for those candidate sessions;
 # databases without the in-flight columns scan every assistant message.
 #
-# Usage: sesh-waiting.sh [--json]
+# Usage: sesh-waiting.sh [--json] [--session ID]
+#   --session ID restricts the scan to one session (internal; prune revalidation)
 #   default prints a human table; --json prints [{id,reason,title,directory,updated}]
 # Keep NEEDS_INPUT_SQL in sync with the TUI sidebar copy in tui-plugins/sesh-panel/tui.tsx.
 set -euo pipefail
 
 OPENCODE_BIN=${SESH_OPENCODE:-opencode}
 JSON=0
+SESSION=''
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --json) JSON=1 ;;
-    --help) echo "usage: ${0##*/} [--json]"; exit 0 ;;
+    --session)
+      SESSION=${2:-}
+      [[ "$SESSION" =~ ^ses_[A-Za-z0-9]+$ ]] || { echo 'sesh: invalid session id' >&2; exit 2; }
+      shift ;;
+    --help) echo "usage: ${0##*/} [--json] [--session ID]"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
   shift
@@ -62,6 +68,8 @@ STUCK_BEFORE=$((NOW_MS - 600000))
 # NEEDS_INPUT_SQL (shared heuristic — keep in sync with tui-plugins/sesh-panel/tui.tsx).
 CANDIDATES=''
 PREFILTER=''
+SESSION_FILTER=''
+[ -z "$SESSION" ] || SESSION_FILTER="AND s.id = '$SESSION'"
 HAS_COLUMNS=0
 if [ -n "$SQLITE_BIN" ]; then
   HAS_COLUMNS=$("$SQLITE_BIN" -readonly "$DB_PATH" "SELECT count(*) = 3 FROM pragma_table_info('session_v2') WHERE name IN ('time_busy', 'time_idle', 'time_suspended');" 2>/dev/null || echo 0)
@@ -70,9 +78,11 @@ if [ "$HAS_COLUMNS" = 1 ]; then
   CANDIDATES="cand AS (
   SELECT id FROM session_v2
   WHERE time_suspended IS NOT NULL AND COALESCE(parent_id, '') = '' AND COALESCE(time_archived, 0) = 0
-    AND time_busy > COALESCE(time_idle, 0)
+    AND time_busy > COALESCE(time_idle, 0)${SESSION:+ AND id = '$SESSION'}
 ), "
   PREFILTER="AND m.session_id IN (SELECT id FROM cand)"
+elif [ -n "$SESSION" ]; then
+  PREFILTER="AND m.session_id = '$SESSION'"
 fi
 
 read -r -d '' QUERY <<SQL || true
@@ -98,6 +108,7 @@ SELECT s.id AS id, s.directory AS directory, s.title AS title, s.time_updated AS
   ) THEN 'question' ELSE 'stuck' END AS reason
 FROM session_v2 s
 WHERE COALESCE(s.time_archived, 0) = 0
+  $SESSION_FILTER
   AND COALESCE(s.parent_id, '') = ''
   AND (EXISTS (
     SELECT 1 FROM live

@@ -498,7 +498,7 @@ before_prune=$(session_set)
 "$prune" --older-than 30d --dry-run > "$fixture/prune-dry.txt"
 grep -Fq 'ses_pruneold' "$fixture/prune-dry.txt"
 grep -Fq 'ses_delold' "$fixture/prune-dry.txt"
-for excluded in ses_prunepin ses_prunenew ses_waitq ses_waitstuck ses_childold; do
+for excluded in ses_prunepin ses_prunenew ses_waitq ses_waitstuck ses_childold ses_waitactive ses_waitparent; do
   grep -Fq "$excluded" "$fixture/prune-dry.txt" && { echo "prune listed $excluded" >&2; exit 1; }
 done
 [ "$(session_set)" = "$before_prune" ] || { echo "dry run deleted sessions" >&2; exit 1; }
@@ -509,7 +509,7 @@ fi
 exists() { sqlite3 "$SESH_DB" "SELECT count(*) FROM session_v2 WHERE id = '$1';"; }
 [ "$(exists ses_pruneold)" = 0 ]
 [ "$(exists ses_delold)" = 0 ]
-for kept in ses_prunepin ses_prunenew ses_waitq ses_waitstuck ses_runnow; do
+for kept in ses_prunepin ses_prunenew ses_waitq ses_waitstuck ses_runnow ses_waitactive ses_waitparent; do
   [ "$(exists "$kept")" = 1 ] || { echo "prune deleted $kept" >&2; exit 1; }
 done
 
@@ -519,6 +519,41 @@ add_part 'ses_delold2' 'msg_do1' 'user' 'text' 'delete work two' 1600000100000
 "$prune" --older-than 30d --yes > /dev/null
 [ "$(sqlite3 "$SESH_DB" "SELECT count(*) FROM session_v2 WHERE id = 'ses_delold2';")" = 0 ]
 [ "$(sqlite3 "$SESH_DB" "SELECT count(*) FROM session_v2 WHERE id = 'ses_prunepin';")" = 1 ]
+
+# 24b. Candidates that change after the scan are skipped, not deleted.
+race_ts=1600000100000
+for r in a b c d e f g h; do
+  race_ts=$((race_ts + 1))
+  add_session "ses_race$r" "$two" "Race $r" 1600000000000 $race_ts
+done
+tool_msg 'ses_racef' 'msg_rf1' 'question' 'pending' 1600000100000
+sqlite3 "$SESH_DB" "INSERT INTO session_v2 (id, directory, title, time_created, time_updated, time_archived, parent_id) VALUES ('ses_racekid', '$two', 'Race child', 1600000000000, 1600000100000, NULL, 'ses_raceh');"
+cat > "$fixture/stubbin/opencode-race" <<EOF
+#!/bin/bash
+if [ "\$3" = ses_racea ]; then
+  sqlite3 "$SESH_DB" "UPDATE session_v2 SET time_updated = $recent WHERE id = 'ses_raceb'; UPDATE session_v2 SET time_archived = $recent WHERE id = 'ses_racec';"
+  "$pins" toggle-session ses_raced > /dev/null
+  sqlite3 "$SESH_DB" "UPDATE session_v2 SET time_busy = 1600000100000, time_idle = NULL, time_suspended = 1600000100000 WHERE id = 'ses_racef';
+    INSERT INTO fixture_message (id, session_id, time_created, time_updated, data) VALUES ('msg_rg1', 'ses_raceg', $recent, $recent, '{\"role\":\"assistant\"}');
+    INSERT INTO fixture_message (id, session_id, time_created, time_updated, data) VALUES ('msg_rk1', 'ses_racekid', $recent, $recent, '{\"role\":\"assistant\"}');"
+fi
+exec "$fixture/stubbin/opencode" "\$@"
+EOF
+chmod +x "$fixture/stubbin/opencode-race"
+race_out=$(SESH_OPENCODE="$fixture/stubbin/opencode-race" "$prune" --older-than 30d --yes 2>&1)
+[ "$(exists ses_racea)" = 0 ] || { echo "race: first candidate kept" >&2; exit 1; }
+[ "$(exists ses_racee)" = 0 ] || { echo "race: unchanged candidate kept" >&2; exit 1; }
+for kept in ses_raceb ses_racec ses_raced ses_racef ses_raceg ses_raceh; do
+  [ "$(exists "$kept")" = 1 ] || { echo "prune deleted changed session $kept" >&2; exit 1; }
+  printf '%s' "$race_out" | grep -Fq "Skipped $kept" || { echo "prune did not report skipping $kept" >&2; exit 1; }
+done
+"$pins" toggle-session ses_raced > /dev/null
+[ "$("$PACKAGE_DIR/bin/sesh-waiting.sh" --json --session ses_racef | "$SESH_JQ" 'length')" = 1 ]
+[ "$("$PACKAGE_DIR/bin/sesh-waiting.sh" --json --session ses_waitq | "$SESH_JQ" 'length')" = 1 ]
+[ "$("$PACKAGE_DIR/bin/sesh-waiting.sh" --json --session ses_prunenew | "$SESH_JQ" 'length')" = 0 ]
+if "$PACKAGE_DIR/bin/sesh-waiting.sh" --json --session "x' OR 1=1 --" >/dev/null 2>&1; then
+  echo "waiting --session accepted an invalid id" >&2; exit 1
+fi
 
 # 25. Cost digest groups assistant-message cost by directory and splits a
 # recent window from lifetime, so a half-finished day is not inflated by a
@@ -612,11 +647,12 @@ rm "$SESH_PINS_FILE"
 mv "$fixture/pins-saved.json" "$SESH_PINS_FILE"
 cat > "$fixture/fail-waiting" <<EOF
 #!/bin/bash
-case "\$*" in *'s.parent_id'*) exit 1;; esac
+case "\$*" in *'AS reason'*) exit 1;; esac
 exec "$SESH_SQLITE" "\$@"
 EOF
 chmod +x "$fixture/fail-waiting"
-if SESH_SQLITE="$fixture/fail-waiting" "$prune" --yes >/dev/null 2>&1; then echo 'prune ignored waiting query failure' >&2; exit 1; fi
+if SESH_SQLITE="$fixture/fail-waiting" "$prune" --yes >"$fixture/prune-waiting.log" 2>&1; then echo 'prune ignored waiting query failure' >&2; exit 1; fi
+grep -Fq 'waiting-session protection unavailable' "$fixture/prune-waiting.log"
 [ "$(session_set)" = "$before_prune" ]
 
 # 30. Invalid caches are rebuilt, and early refresh exits release their lock.

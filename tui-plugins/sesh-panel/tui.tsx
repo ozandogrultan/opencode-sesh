@@ -680,7 +680,9 @@ async function fetchEntries(api: TuiPluginApi, active = () => true): Promise<Ent
   const home = process.env.HOME ?? ""
   if (!active()) return { entries: [], truncated: false }
   const projectResult = await api.client.project.list()
+  if ((projectResult as any)?.error) throw (projectResult as any).error
   const projects = ((projectResult?.data ?? projectResult) as Project[]) ?? []
+  if (!Array.isArray(projects)) throw new Error("Invalid project list response")
   const projectName = new Map<string, string>(
     projects.map((p) => [p.id, p.name?.trim() || shortDir(p.canonical, home)]),
   )
@@ -694,8 +696,10 @@ async function fetchEntries(api: TuiPluginApi, active = () => true): Promise<Ent
       roots: true,
       ...(cursor === undefined ? {} : { cursor }),
     })
+    if ((result as any)?.error) throw (result as any).error
     const page = ((result?.data ?? result) as Session[]) ?? []
-    if (!Array.isArray(page) || page.length === 0) break
+    if (!Array.isArray(page)) throw new Error("Invalid session list response")
+    if (page.length === 0) break
     sessions.push(...page)
     if (!result.cursor?.next) break
     if (sessions.length >= SESSION_MAX) {
@@ -871,6 +875,8 @@ function createSessionPoll(api: TuiPluginApi, refreshPins: () => void) {
   // Whether `snapshot.waiting` came from a poll that ran the query; a poll
   // without waiting listeners clears it so a later subscriber never sees a stale set.
   let waitingLoaded = false
+  // Only an already-running poll can carry a pre-delete snapshot.
+  const deleted = new Set<string>()
   const active = () => listeners.size > 0
   const wantsWaiting = () => [...listeners.values()].some(Boolean)
   const load = () => {
@@ -881,13 +887,17 @@ function createSessionPoll(api: TuiPluginApi, refreshPins: () => void) {
         const result = await fetchEntries(api, active)
         if (!active()) return
         const previous = new Map(snapshot.entries.map((entry) => [entry.id, entry]))
-        const entries = result.entries.map((entry) => {
+        const visible = deleted.size ? result.entries.filter((entry) => !deleted.has(entry.id)) : result.entries
+        const entries = visible.map((entry) => {
           const old = previous.get(entry.id)
           return old && old.title === entry.title && old.dir === entry.dir && old.group === entry.group && old.updated === entry.updated ? old : entry
         })
         const unchanged = entries.length === snapshot.entries.length && entries.every((entry, i) => entry === snapshot.entries[i])
         snapshot = { ...snapshot, entries: unchanged ? snapshot.entries : entries, failed: false }
-      } catch {
+      } catch (error) {
+        if (!snapshot.failed && snapshot.entries.length > 0) {
+          api.ui.toast({ message: withReason("Could not refresh sessions; showing the last known list", error), variant: "warning" })
+        }
         snapshot = { ...snapshot, failed: true }
       }
       if (!active()) return
@@ -914,9 +924,9 @@ function createSessionPoll(api: TuiPluginApi, refreshPins: () => void) {
         waitingLoaded = false
       }
       for (const listener of [...listeners.keys()]) listener(snapshot)
-    })().finally(() => { inFlight = undefined })
+    })().finally(() => { deleted.clear(); inFlight = undefined })
   }
-  return (listener: (snapshot: SessionSnapshot) => void, options: { waiting?: boolean } = {}) => {
+  const subscribe = (listener: (snapshot: SessionSnapshot) => void, options: { waiting?: boolean } = {}) => {
     const needsWaiting = options.waiting === true
     listeners.set(listener, needsWaiting)
     listener(snapshot)
@@ -934,6 +944,13 @@ function createSessionPoll(api: TuiPluginApi, refreshPins: () => void) {
       }
     }
   }
+  subscribe.forget = (id: string) => {
+    if (inFlight) deleted.add(id)
+    if (!snapshot.entries.some((entry) => entry.id === id)) return
+    snapshot = { ...snapshot, entries: snapshot.entries.filter((entry) => entry.id !== id) }
+    for (const listener of [...listeners.keys()]) listener(snapshot)
+  }
+  return subscribe
 }
 
 function costRowsQuery(cutoff: number, includeLegacy: boolean): string {
@@ -1162,6 +1179,8 @@ WHERE session_id IN (${placeholders}) AND type IN ('user', 'assistant')
 GROUP BY session_id`
 }
 
+type TranscriptSignature = { n: number; m: number; bytes: number }
+
 // Index titles/directories immediately, then add transcript text progressively
 // in batches so the render thread can breathe. Covers every entry, not a fixed
 // newest window; `onProgress` lets the picker show coverage. Local extraction
@@ -1188,6 +1207,7 @@ async function buildSearchIndex(
   report(false)
 
   if (!active()) return index
+  let signatures: Map<string, TranscriptSignature> | undefined = new Map()
   try {
     // `entries` must be the full session list: sessions missing from it are pruned.
     const idSet = new Set(ids)
@@ -1195,19 +1215,21 @@ async function buildSearchIndex(
     // Undefined when the signature query fails (octet_length needs SQLite
     // >= 3.43, and macOS Bun uses the system SQLite): extract everything
     // locally, batched by count only, and cache nothing.
-    let signatures: Map<string, { sig: string; bytes: number }> | undefined = new Map()
     try {
       for (let i = 0; i < ids.length; i += SIGNATURE_CHUNK) {
         const chunk = ids.slice(i, i + SIGNATURE_CHUNK)
-        const rows = (await run(transcriptSignatureQuery(chunk.length), chunk)) as { sid: string; n: number; m: number; bytes: number }[]
+        const rows = (await run(transcriptSignatureQuery(chunk.length), chunk)) as (TranscriptSignature & { sid: string })[]
         if (!active()) return index
-        for (const row of rows) signatures.set(row.sid, { sig: `${row.n}:${row.m}:${row.bytes}`, bytes: row.bytes ?? 0 })
+        for (const row of rows) signatures.set(row.sid, row)
       }
     } catch {
       if (!active()) return index
       signatures = undefined
     }
-    const sigs = signatures && new Map(entries.map((entry) => [entry.id, `${entry.updated}:${signatures!.get(entry.id)?.sig ?? "0:0:0"}`]))
+    const sigs = signatures && new Map(entries.map((entry) => {
+      const row = signatures?.get(entry.id)
+      return [entry.id, `${entry.updated}:${row?.n ?? 0}:${row?.m ?? 0}:${row?.bytes ?? 0}`]
+    }))
     const stale: string[] = []
     for (const id of ids) {
       const hit = cache.get(id)
@@ -1259,10 +1281,13 @@ async function buildSearchIndex(
   }
 
   if (active() && remaining.size > 0) {
-    await buildSearchIndexRemote(api, [...remaining], index, () => {
-      indexed += 1
-      if (indexed % TRANSCRIPT_BATCH === 0) report(false)
-    }, active)
+    const updated = new Map(entries.map((entry) => [entry.id, entry.updated]))
+    let attempted = 0
+    await buildSearchIndexRemote(api, [...remaining], index, (ok) => {
+      attempted += 1
+      if (ok) indexed += 1
+      if (attempted % TRANSCRIPT_BATCH === 0) report(false)
+    }, active, updated, signatures)
   }
   report(true)
   return index
@@ -1272,8 +1297,10 @@ async function buildSearchIndexRemote(
   api: TuiPluginApi,
   ids: string[],
   index: Map<string, string>,
-  onEach: () => void,
-  active = () => true,
+  onEach: (indexed: boolean) => void,
+  active: () => boolean,
+  updated: Map<string, number>,
+  signatures?: Map<string, TranscriptSignature>,
 ): Promise<void> {
   const home = process.env.HOME ?? ""
   const cacheDir = process.env.SESH_CACHE_DIR ?? `${process.env.XDG_CACHE_HOME ?? `${home}/.cache`}/sesh`
@@ -1286,23 +1313,35 @@ async function buildSearchIndexRemote(
       if (i >= ids.length) return
       const id = ids[i]
       const base = index.get(id) ?? ""
+      let ok = false
       try {
         const raw = await readFile(`${cacheDir}/extractions/${id}.json`, "utf8")
         if (!active()) return
-        const record = JSON.parse(raw) as { fulltextLower?: unknown; title?: unknown }
-        const fulltext = typeof record?.fulltextLower === "string" ? record.fulltextLower : ""
+        const record = JSON.parse(raw) as { fulltextLower?: unknown; title?: unknown; cacheSchema?: unknown; cacheSession?: unknown; cacheUpdated?: unknown; cacheParts?: unknown; cacheMax?: unknown }
+        const current = updated.get(id)
+        if (record?.cacheSchema !== 3 || record.cacheSession !== id || current === undefined ||
+            record.cacheUpdated !== current || typeof record.fulltextLower !== "string") {
+          throw new Error("invalid or stale extraction cache")
+        }
+        const signature = signatures?.get(id)
+        if (signatures && (record.cacheParts !== (signature?.n ?? 0) || record.cacheMax !== (signature?.m ?? 0))) {
+          throw new Error("stale message cache")
+        }
+        const fulltext = record.fulltextLower
         // Extraction caches prefix the transcript with the cached title. The
         // live entry already indexes its own title; strip that duplicate so a
         // title-only match cannot appear as a transcript excerpt.
         const title = typeof record?.title === "string" ? `${record.title.toLowerCase()} ` : ""
         const transcript = title && fulltext.startsWith(title) ? fulltext.slice(title.length) : fulltext
         index.set(id, `${base} ${transcript}`.trim())
+        ok = true
       } catch {
         if (!active()) return
         try {
           const result = await api.client.session.messages({ sessionID: id, active })
           if (!active()) return
-          const messages = result.data ?? []
+          if ((result as { error?: unknown }).error || !Array.isArray(result.data)) throw new Error("session messages unavailable")
+          const messages = result.data
           const text = messages
             .flatMap((message: any) =>
               message.parts
@@ -1311,9 +1350,10 @@ async function buildSearchIndexRemote(
             )
             .join(" ")
           index.set(id, `${base} ${text}`.trim())
+          ok = true
         } catch {}
       }
-      onEach()
+      onEach(ok)
     }
   }
   await Promise.all(Array.from({ length: Math.min(REMOTE_CONCURRENCY, ids.length) }, worker))
@@ -1930,13 +1970,24 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
         directory: entry.dir || undefined,
       })
       if (result && "error" in result && result.error) throw result.error
-      const { entries: remaining } = await fetchEntries(props.api)
+      let remaining: Entry[]
+      try {
+        remaining = (await fetchEntries(props.api)).entries
+      } catch (error) {
+        props.poll.forget(entry.id)
+        setEntries((current) => current.filter((item) => item.id !== entry.id))
+        setHovered(undefined)
+        props.api.ui.toast({ message: withReason(`Deleted "${truncate(entry.title, 40)}", but could not refresh the list`, error), variant: "warning" })
+        if (currentID() === entry.id) props.api.route.navigate("home")
+        return
+      }
       if (remaining.some((item) => item.id === entry.id)) {
         setEntries(remaining)
         props.api.ui.toast({ message: "Session was not deleted", variant: "error" })
         return
       }
       const scrollTop = sidebarScroll?.scrollTop ?? 0
+      props.poll.forget(entry.id)
       setEntries(remaining)
       setHovered(undefined)
       const restore = () => {
@@ -2425,12 +2476,23 @@ function HomeSessions(props: { api: TuiPluginApi } & PinProps) {
         directory: entry.dir || undefined,
       })
       if (result && "error" in result && result.error) throw result.error
-      const { entries: remaining } = await fetchEntries(props.api)
+      let remaining: Entry[]
+      try {
+        remaining = (await fetchEntries(props.api)).entries
+      } catch (error) {
+        props.poll.forget(entry.id)
+        setEntries((current) => current.filter((item) => item.id !== entry.id))
+        setHovered(undefined)
+        props.api.ui.toast({ message: withReason(`Deleted "${truncate(entry.title, 40)}", but could not refresh the list`, error), variant: "warning" })
+        if ("params" in props.api.route.current && (props.api.route.current.params as any)?.sessionID === entry.id) props.api.route.navigate("home")
+        return
+      }
       if (remaining.some((item) => item.id === entry.id)) {
         setEntries(remaining)
         props.api.ui.toast({ message: "Session was not deleted", variant: "error" })
         return
       }
+      props.poll.forget(entry.id)
       setEntries(remaining)
       setHovered(undefined)
       props.api.ui.toast({ message: `Deleted "${truncate(entry.title, 40)}"`, variant: "info" })
@@ -3126,14 +3188,25 @@ const tui: TuiPlugin = async (api) => {
           directory: entry.dir || undefined,
         })
         if (result && "error" in result && result.error) throw result.error
-        const { entries: remaining } = await fetchEntries(api)
+        const position = selectableEntries().findIndex((item) => item.id === entry.id)
+        let remaining: Entry[]
+        try {
+          remaining = (await fetchEntries(api)).entries
+        } catch (error) {
+          deletedAt = position < 0 ? undefined : position
+          poll.forget(entry.id)
+          setAllEntries((current) => current.filter((item) => item.id !== entry.id))
+          api.ui.toast({ message: withReason(`Deleted "${truncate(entry.title, 40)}", but could not refresh the list`, error), variant: "warning" })
+          if (currentSessionID() === entry.id) api.route.navigate("home")
+          return
+        }
         if (remaining.some((item) => item.id === entry.id)) {
           setAllEntries(remaining)
           api.ui.toast({ message: "Session was not deleted", variant: "error" })
           return
         }
-        deletedAt = selectableEntries().findIndex((item) => item.id === entry.id)
-        if (deletedAt < 0) deletedAt = undefined
+        deletedAt = position < 0 ? undefined : position
+        poll.forget(entry.id)
         setAllEntries(remaining)
         api.ui.toast({ message: `Deleted "${truncate(entry.title, 40)}"`, variant: "info" })
         if (currentSessionID() === entry.id) api.route.navigate("home")

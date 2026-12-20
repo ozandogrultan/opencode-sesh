@@ -628,7 +628,7 @@ function makeApi(sessions, { latency = 0 } = {}) {
 {
   const entry = { id: "ses_excerpt", title: "Title Only", dir: "/project", group: "project", updated: 1 }
   const cached = loadDataLayer(async () => JSON.stringify({
-    title: "Title Only", fulltextLower: "title only A genuine transcript mention of widgets here",
+    cacheSchema: 3, cacheSession: "ses_excerpt", cacheUpdated: 1, title: "Title Only", fulltextLower: "title only A genuine transcript mention of widgets here",
   }))
   const index = await cached.buildSearchIndex(
     { client: { session: { messages: async () => { throw new Error("cache was ignored") } } } }, [entry],
@@ -648,6 +648,44 @@ function makeApi(sessions, { latency = 0 } = {}) {
   assert.deepEqual(filterPickerEntries([entry, other], filters, index, new Set([entry.id]), [entry.id]), [entry])
   assert.deepEqual(filterPickerEntries([entry, other], filters, index, new Set(), [entry.id]), [])
   assert.deepEqual(filterPickerEntries([entry, other], filters, index, new Set([entry.id]), []), [])
+}
+
+// Remote fallback: extraction caches are trusted only when schema, session id
+// and update time match the live entry; failed reads never count as indexed.
+{
+  const entry = { id: "ses_fresh", title: "Fresh", dir: "/p", group: "p", updated: 500 }
+  const record = (over) => JSON.stringify({ cacheSchema: 3, cacheSession: entry.id, cacheUpdated: 500, title: "Fresh", fulltextLower: "fresh cachedtext", ...over })
+  const live = (text) => ({ client: { session: { messages: async () => ({ data: [{ parts: [{ type: "text", text }] }] }) } } })
+  const run = async (raw, api, query = async () => { throw new Error("no local") }) => {
+    const progress = []
+    const index = await loadDataLayer(async () => raw).buildSearchIndex(api, [entry], (p) => progress.push({ ...p }), undefined, query, new Map())
+    return { index, last: progress.at(-1) }
+  }
+  const nolive = { client: { session: { messages: async () => { throw new Error("cache was ignored") } } } }
+  assert.match((await run(record(), nolive)).index.get(entry.id), /cachedtext/, "valid cache is reused")
+  for (const [label, over] of [["stale", { cacheUpdated: 499 }], ["wrong schema", { cacheSchema: 2 }], ["wrong session", { cacheSession: "ses_other" }], ["missing metadata", { cacheSchema: undefined }], ["missing text", { fulltextLower: undefined }]]) {
+    const { index } = await run(record(over), live("Livetext"))
+    assert.match(index.get(entry.id), /Livetext/, label + " cache must fall back to live messages")
+    assert.ok(!index.get(entry.id).includes("cachedtext"), label + " cache text must not be indexed")
+  }
+  const signatureOnly = async (sql) => {
+    if (sql.includes("octet_length")) return [{ sid: entry.id, n: 2, m: 501, bytes: 42 }]
+    throw new Error("local extraction failed")
+  }
+  for (const fields of [{ cacheParts: 1, cacheMax: 501 }, { cacheParts: 2, cacheMax: 499 }]) {
+    const result = await run(record(fields), live("Livetext"), signatureOnly)
+    assert.match(result.index.get(entry.id), /Livetext/, "message changes invalidate a cache even when session time is unchanged")
+  }
+  const failing = { client: { session: { messages: async () => { throw new Error("boom") } } } }
+  assert.equal((await run(record({ cacheUpdated: 1 }), failing)).last.indexed, 0, "thrown read is not indexed")
+  const errored = { client: { session: { messages: async () => ({ error: { message: "nope" } }) } } }
+  assert.equal((await run("not json", errored)).last.indexed, 0, "error result is not indexed")
+  const invalid = { client: { session: { messages: async () => ({ data: "garbage" }) } } }
+  assert.equal((await run("not json", invalid)).last.indexed, 0, "invalid data is not indexed")
+  const malformed = { client: { session: { messages: async () => ({ data: [{}] }) } } }
+  assert.equal((await run("not json", malformed)).last.indexed, 0, "missing message parts are not indexed")
+  const empty = await run("not json", { client: { session: { messages: async () => ({ data: [] }) } } })
+  assert.equal(empty.last.indexed, 1, "successful empty read is indexed")
 }
 
 // Triage timestamps come from the oldest unresolved question/running tool,
@@ -1459,12 +1497,52 @@ function makeApi(sessions, { latency = 0 } = {}) {
   release()
   await delay(10)
   assert.equal(seen.at(-1).entries, entries)
+  tick()
+  await delay(0)
+  subscribe.forget(entries[0].id)
+  assert.deepEqual(seen.at(-1).entries, entries.slice(1))
+  release()
+  await delay(10)
+  assert.deepEqual(seen.at(-1).entries, entries.slice(1), "an earlier poll cannot restore a deleted row")
   first()
   assert.equal(clears, 0)
   second()
   assert.equal(clears, 1)
   tick()
-  assert.equal(refreshes, 2)
+  assert.equal(refreshes, 3)
+}
+
+// A failed second page must never replace a complete list with a partial one.
+{
+  let tick
+  const data = loadDataLayer(undefined, {
+    setInterval: (callback) => { tick = callback; return 1 },
+    clearInterval: () => {},
+  })
+  const api = makeApi(sessionsFor(2))
+  const warnings = []
+  api.ui = { toast: (toast) => warnings.push(toast) }
+  let latest
+  const stop = data.createSessionPoll(api, () => {})((snapshot) => { latest = snapshot })
+  await delay(10)
+  const previous = latest.entries
+  assert.equal(previous.length, 2)
+  api.client.experimental.session.list = async ({ cursor }) => cursor
+    ? { error: { message: "offline" } }
+    : { data: sessionsFor(1), cursor: { next: "second" } }
+  for (let i = 0; i < 2; i++) {
+    tick()
+    await delay(10)
+    assert.equal(latest.failed, true)
+    assert.equal(latest.entries, previous)
+  }
+  assert.equal(warnings.length, 1)
+  api.client.experimental.session.list = async () => ({ data: [] })
+  tick()
+  await delay(10)
+  assert.equal(latest.failed, false)
+  assert.deepEqual(latest.entries, [])
+  stop()
 }
 
 // A running poll reloads for a new `waiting` subscriber that has no needs-input

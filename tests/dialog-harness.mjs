@@ -105,6 +105,7 @@ export async function createHarness({ width, height, sessions, waiting = [], cos
   const layers = new Set()
   const toasts = []
   const navigations = []
+  const forgotten = []
   let cleared = 0
   let backdropPresses = 0
   let listedSessions = [...sessions]
@@ -185,7 +186,7 @@ export async function createHarness({ width, height, sessions, waiting = [], cos
     return setup.captureCharFrame()
   }
   return {
-    api, setup, panel, layers, toasts, navigations, command, show, setMode,
+    api, setup, panel, layers, toasts, navigations, forgotten, command, show, setMode,
     // Resize the terminal and the dialog host together, as the real host does.
     async resize(columns, rows, dialogWidth) {
       setup.resize(columns, rows)
@@ -213,7 +214,7 @@ export async function createHarness({ width, height, sessions, waiting = [], cos
       const entries = sessions.map((entry) => ({ id: entry.id, title: entry.title, dir: entry.directory, group: entry.directory, updated: entry.time.updated }))
       await render(() => panel.SidebarHost({ width, height, panelProps: {
         api, pins: () => ({ sessions: [], directories: [] }), onTogglePin() {},
-        poll(listener) { listener({ entries, waiting: new Map(waiting.map((id) => [id, "question"])), running: new Set(), failed: false }); return () => {} },
+        poll: Object.assign((listener) => { listener({ entries, waiting: new Map(waiting.map((id) => [id, "question"])), running: new Set(), failed: false }); return () => {} }, { forget: (id) => forgotten.push(id) }),
       } }), setup.renderer)
       await setup.flush()
       await setup.flush()
@@ -224,7 +225,7 @@ export async function createHarness({ width, height, sessions, waiting = [], cos
       const entries = sessions.map((entry) => ({ id: entry.id, title: entry.title, dir: entry.directory, group: entry.directory, updated: entry.time.updated }))
       await render(() => panel.HomeHost({ width, height, panelProps: {
         api, pins: () => ({ sessions: [], directories: [] }), onTogglePin() {},
-        poll(listener) { listener({ entries, waiting: new Map(), running: new Set(), failed: false }); return () => {} },
+        poll: Object.assign((listener) => { listener({ entries, waiting: new Map(), running: new Set(), failed: false }); return () => {} }, { forget: (id) => forgotten.push(id) }),
       } }), setup.renderer)
       for (let i = 0; i < 5; i++) await setup.flush()
       return setup.captureCharFrame()
