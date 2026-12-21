@@ -96,7 +96,7 @@ export const session = (index, title, dir = "/work/project") => ({
   time: { created: Date.now() - index * 60000 - 5000, updated: Date.now() - index * 60000 },
 })
 
-export async function createHarness({ width, height, sessions, waiting = [], costRows = [], transcript = "", source, indexDelay = 0 }) {
+export async function createHarness({ width, height, sessions, waiting = [], costRows = [], transcript = "", source, indexDelay = 0, messages = [] }) {
   const restoreEnv = stripCmuxEnv()
   const panel = await loadPanel(source)
   const setup = await createTestRenderer({ width, height })
@@ -154,11 +154,12 @@ export async function createHarness({ width, height, sessions, waiting = [], cos
       },
     },
   }
-  panel.__setDb(async (sql) => {
+  panel.__setDb(async (sql, params) => {
     if (/pragma_table_info/i.test(sql)) return []
     if (sql.includes("question_since")) return []
     if (sql.startsWith("WITH msg AS")) {
       if (indexDelay) await new Promise((resolve) => setTimeout(resolve, indexDelay))
+      if (sql.includes("AS role")) return messages.map((message, rid) => ({ sid: params[0], rid, ...message }))
       return sessions.map((entry) => ({ sid: entry.id, text: transcript }))
     }
     return waiting.map((id) => ({ id, reason: "question" }))

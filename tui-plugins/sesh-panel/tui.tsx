@@ -1156,18 +1156,19 @@ GROUP BY live.session_id`, parts ? [...batch, ...batch] : batch)) as { id: strin
 // Text parts only, extracted inside SQLite so tool and reasoning payloads never
 // reach the caller. The CASE guards keep json_extract away from malformed rows
 // and non-object parts, which SQL AND ordering alone would not.
-function transcriptTextQuery(count: number, parts: boolean): string {
+// `messages` adds the message id and role, for previews.
+function transcriptTextQuery(count: number, parts: boolean, messages = false): string {
   const placeholders = Array.from({ length: count }, () => "?").join(",")
   return `WITH msg AS (
-  SELECT session_id AS sid, seq, rowid AS rid,${parts ? " id, type," : ""} CASE WHEN json_valid(data) THEN data END AS doc
+  SELECT session_id AS sid, seq, rowid AS rid, type,${parts ? " id," : ""} CASE WHEN json_valid(data) THEN data END AS doc
   FROM session_message
   WHERE session_id IN (${placeholders}) AND type IN ('user', 'assistant')
 ), parts AS (
-  SELECT sid, seq, rid, 0 AS part,
+  SELECT sid, seq, rid, type, 0 AS part,
     CASE WHEN json_type(doc, '$.text') = 'text' THEN json_extract(doc, '$.text') END AS text
   FROM msg
   UNION ALL
-  SELECT msg.sid, msg.seq, msg.rid, 1 + item.key AS part,
+  SELECT msg.sid, msg.seq, msg.rid, msg.type, 1 + item.key AS part,
     CASE WHEN item.type = 'object' THEN
       CASE WHEN json_extract(item.value, '$.type') = 'text' AND json_type(item.value, '$.text') = 'text'
         THEN json_extract(item.value, '$.text') END
@@ -1175,14 +1176,14 @@ function transcriptTextQuery(count: number, parts: boolean): string {
   FROM msg, json_each(msg.doc, '$.content') AS item
   WHERE json_type(msg.doc, '$.content') = 'array'${parts ? `
   UNION ALL
-  SELECT msg.sid, msg.seq, msg.rid, 1 + p.ordinal AS part,
+  SELECT msg.sid, msg.seq, msg.rid, msg.type, 1 + p.ordinal AS part,
     CASE WHEN json_valid(p.data) THEN
       CASE WHEN json_type(p.data, '$.text') = 'text' THEN json_extract(p.data, '$.text') END
     END AS text
   FROM msg JOIN session_part p ON p.message_id = msg.id
   WHERE msg.type = 'assistant' AND p.type = 'text'` : ""}
 )
-SELECT sid, text FROM parts WHERE text IS NOT NULL AND text <> '' ORDER BY sid, seq, rid, part`
+SELECT sid,${messages ? " rid, type AS role," : ""} text FROM parts WHERE text IS NOT NULL AND text <> '' ORDER BY sid, seq, rid, part`
 }
 
 // Transcript text per session for the plugin lifetime; memory only, so
@@ -1521,12 +1522,63 @@ function transcriptMatchExcerpt(indexed: string | undefined, entry: Entry, query
   const needle = parseSearchQuery(query).text
   if (!indexed || !needle) return undefined
   const transcriptStart = `${entry.title} ${entry.dir}`.length + 1
-  const at = indexed.toLowerCase().indexOf(needle, transcriptStart)
-  if (at < 0) return undefined
-  const start = Math.max(transcriptStart, at - 28)
-  const end = Math.min(indexed.length, Math.max(at + needle.length + 28, start + 90))
-  const excerpt = indexed.slice(start, end).replace(/\s+/g, " ").trim()
-  return `${start > transcriptStart ? "…" : ""}${excerpt}${end < indexed.length ? "…" : ""}`
+  // The newest match, which is also where the preview opens.
+  const at = foldCase(indexed).lastIndexOf(needle)
+  if (at < transcriptStart) return undefined
+  return matchExcerpt(indexed, at, needle.length, transcriptStart)
+}
+
+// Lowercase without changing length ("İ" grows), so offsets fit the original.
+function foldCase(text: string): string {
+  const lower = text.toLowerCase()
+  if (lower.length === text.length) return lower
+  return Array.from(text, (char) => (char.toLowerCase().length === char.length ? char.toLowerCase() : char)).join("")
+}
+
+function matchExcerpt(text: string, at: number, length: number, from = 0, lead = 28): string {
+  const start = Math.max(from, at - lead)
+  const end = Math.min(text.length, Math.max(at + length + 28, start + 90))
+  const excerpt = text.slice(start, end).replace(/\s+/g, " ").trim()
+  return `${start > from ? "…" : ""}${excerpt}${end < text.length ? "…" : ""}`
+}
+
+type PreviewMessage = { role?: string; text: string }
+type TranscriptPreview = { text: string; match?: { excerpt: string; count: number } }
+
+// Messages up to the newest one containing `needle`, which starts at most three
+// lines before its last occurrence, at a line or word break, reopening a code
+// block the cut would leave unbalanced. bin/sesh-preview.sh does the same.
+function previewFromMatch(messages: PreviewMessage[], needle: string): { messages: PreviewMessage[]; excerpt: string; count: number } | undefined {
+  const matching = needle ? messages.filter((message) => foldCase(message.text).includes(needle)) : []
+  const newest = matching.at(-1)
+  if (!newest) return undefined
+  const at = foldCase(newest.text).lastIndexOf(needle)
+  let text = newest.text
+  if (at > 300 || text.slice(0, at).split("\n").length > 4) {
+    const near = text.slice(Math.max(0, at - 160), at)
+    const lead = near.includes("\n") ? near.split("\n").slice(1).slice(-4).join("\n") : near.slice(near.indexOf(" ") + 1)
+    const cut = at - lead.length
+    const fences = text.slice(0, cut).split("\n").filter((line) => /^ {0,3}(?:`{3}|~~~)/.test(line))
+    text = `…\n\n${fences.length % 2 ? `${fences.at(-1)}\n` : ""}${text.slice(cut)}`
+  }
+  return {
+    messages: [...messages.slice(0, messages.lastIndexOf(newest)), { ...newest, text }],
+    excerpt: matchExcerpt(newest.text, at, needle.length, 0, 8),
+    count: matching.length,
+  }
+}
+
+async function queryTranscriptMessages(run: DbRun, sessionID: string): Promise<PreviewMessage[]> {
+  if (!SESSION_ID_PATTERN.test(sessionID)) return []
+  const rows = (await run(transcriptTextQuery(1, await hasSessionParts(run), true), [sessionID])) as { sid: string; rid: number; role: string; text: string }[]
+  const messages = new Map<number, PreviewMessage>()
+  for (const row of rows) {
+    if (row.sid !== sessionID) continue
+    const message = messages.get(row.rid)
+    if (message) message.text += `\n${row.text}`
+    else messages.set(row.rid, { role: row.role, text: row.text })
+  }
+  return [...messages.values()]
 }
 
 type PickerFilters = { query: string; scope?: string; waitingOnly: boolean; pinnedOnly: boolean }
@@ -1614,28 +1666,40 @@ function Highlighted(props: {
   )
 }
 
-async function fetchTranscriptText(api: TuiPluginApi, sessionID: string): Promise<string> {
+async function fetchPreviewMessages(api: TuiPluginApi, sessionID: string, preview: boolean): Promise<PreviewMessage[]> {
+  const result = await api.client.session.messages({ sessionID, preview })
+  return (result.data ?? []).map((message: any) => ({
+    role: (message.info as { role?: string }).role,
+    text: message.parts
+      .filter((part: any) => part.type === "text")
+      .map((part: any) => (part as { text: string }).text)
+      .join("\n"),
+  }))
+}
+
+function previewMarkdown(messages: PreviewMessage[]): string {
+  const blocks = messages
+    .map((message) => ({ ...message, text: message.text.trim() }))
+    .filter((message) => message.text)
+    .slice(-TRANSCRIPT_PREVIEW_TURNS)
+    .reverse()
+    .map(({ role, text }) => `**${role === "user" ? "You" : "Assistant"}**\n\n${text.slice(0, TRANSCRIPT_PREVIEW_CHARS)}`)
+  return blocks.join("\n\n---\n\n") || "(no text in this session)"
+}
+
+// A match can be anywhere, so searching reads the whole transcript: from the
+// local store when possible, else page by page through the API.
+async function fetchTranscriptPreview(api: TuiPluginApi, sessionID: string, needle = ""): Promise<TranscriptPreview> {
   try {
-    const result = await api.client.session.messages({ sessionID, preview: true })
-    const messages = result.data ?? []
-    const blocks = messages
-      .map((message: any) => {
-        const text = message.parts
-          .filter((part: any) => part.type === "text")
-          .map((part: any) => (part as { text: string }).text)
-          .join("\n")
-          .trim()
-        if (!text) return ""
-        const role = (message.info as { role?: string }).role
-        return `**${role === "user" ? "You" : "Assistant"}**\n\n${text.slice(0, TRANSCRIPT_PREVIEW_CHARS)}`
-      })
-      .filter(Boolean)
-      .slice(-TRANSCRIPT_PREVIEW_TURNS)
-      .reverse()
-    const text = blocks.join("\n\n---\n\n")
-    return text || "(no text in this session)"
+    if (needle) {
+      const local = await queryTranscriptMessages(dbClient.run, sessionID).catch(() => [])
+      const messages = local.length ? local : await fetchPreviewMessages(api, sessionID, false)
+      const found = previewFromMatch(messages, needle)
+      if (found) return { text: previewMarkdown(found.messages), match: { excerpt: found.excerpt, count: found.count } }
+    }
+    return { text: previewMarkdown(await fetchPreviewMessages(api, sessionID, true)) }
   } catch {
-    return "(preview unavailable)"
+    return { text: "(preview unavailable)" }
   }
 }
 
@@ -1661,7 +1725,7 @@ function createTranscriptPreview(api: TuiPluginApi) {
     if (previewID()) close()
     setPreviewID(entry.id)
     setPreviewText("Loading…")
-    void fetchTranscriptText(api, entry.id).then((text) => {
+    void fetchTranscriptPreview(api, entry.id).then(({ text }) => {
       if (previewID() === entry.id) setPreviewText(text)
     })
     api.ui.dialog.replace(
@@ -3071,7 +3135,7 @@ const tui: TuiPlugin = async (api) => {
     }
 
     const [allEntries, setAllEntries] = createSignal<Entry[]>(entries)
-    const [previewText, setPreviewText] = createSignal("")
+    const [preview, setPreview] = createSignal<TranscriptPreview>({ text: "" })
     const [showPreview, setShowPreview] = createSignal(false)
     const [query, setQuery] = createSignal(pickerState.query)
     const [cursor, setCursor] = createSignal(0)
@@ -3241,23 +3305,21 @@ const tui: TuiPlugin = async (api) => {
       previousSelection = rows
     })
 
-    const previewCache = new Map<string, string>()
+    const previewCache = new Map<string, TranscriptPreview>()
     let previewTimer: ReturnType<typeof setTimeout> | undefined
+    let previewScroll: { scrollTo(position: number): void } | undefined
+    // Another transcript or match starts at its top.
+    createEffect(on(preview, () => previewScroll?.scrollTo(0), { defer: true }))
 
     const previewID = () => selectableEntries()[cursor()]?.id
 
-    const loadPreview = async (id: string | undefined) => {
-      if (!id) return
-      const cached = previewCache.get(id)
-      if (cached !== undefined) {
-        setPreviewText(cached)
-        return
-      }
-      try {
-        const text = await fetchTranscriptText(api, id)
-        previewCache.set(id, text)
-        if (showPreview() && previewID() === id) setPreviewText(text)
-      } catch {}
+    const previewKey = (id: string) => `${id} ${parsedQuery().text}`
+
+    const loadPreview = async (id: string) => {
+      const key = previewKey(id)
+      const loaded = await fetchTranscriptPreview(api, id, parsedQuery().text)
+      previewCache.set(key, loaded)
+      if (showPreview() && previewID() === id && previewKey(id) === key) setPreview(loaded)
     }
 
     const currentSessionID = () => {
@@ -3277,13 +3339,13 @@ const tui: TuiPlugin = async (api) => {
       const id = previewID()
       if (previewTimer) clearTimeout(previewTimer)
       if (!showing || !id) return
-      const cached = previewCache.get(id)
+      const cached = previewCache.get(previewKey(id))
       if (cached !== undefined) {
-        setPreviewText(cached)
+        setPreview(cached)
         return
       }
       // Never show another session's transcript beneath the new selection.
-      setPreviewText("Loading…")
+      setPreview({ text: "Loading…" })
       previewTimer = setTimeout(() => void loadPreview(id), 120)
     })
 
@@ -3891,9 +3953,27 @@ const tui: TuiPlugin = async (api) => {
                   </text>
                 </box>
               </Show>
-              <scrollbox flexGrow={1} scrollbarOptions={{ visible: false }}>
+              <Show when={previewID() ? preview().match : undefined}>
+                {(match: Accessor<{ excerpt: string; count: number }>) => (
+                  <box flexDirection="row" gap={1} flexShrink={0}>
+                    <Highlighted
+                      fit
+                      text={`↳ ${match().excerpt}`}
+                      query={parsedQuery().text}
+                      color={api.theme.current.textMuted}
+                      matchColor={api.theme.current.accent}
+                    />
+                    <Show when={dialogWidth() >= 40}>
+                      <text flexShrink={0} wrapMode="none" style={{ fg: api.theme.current.textMuted }}>
+                        {match().count === 1 ? "1 match" : `newest of ${match().count}`}
+                      </text>
+                    </Show>
+                  </box>
+                )}
+              </Show>
+              <scrollbox ref={(box: { scrollTo(position: number): void }) => { previewScroll = box }} flexGrow={1} scrollbarOptions={{ visible: false }}>
                 <Show when={previewID()} fallback={<text style={{ fg: api.theme.current.textMuted }}>Select a session to preview</text>}>
-                  <Show when={previewText()} fallback={<text style={{ fg: api.theme.current.textMuted }}>Loading…</text>}>
+                  <Show when={preview().text} fallback={<text style={{ fg: api.theme.current.textMuted }}>Loading…</text>}>
                     {(text: Accessor<string>) =>
                       getMarkdownStyle(api.theme.current, (api.renderer as any)?.nativeSession) ? (
                         <markdown

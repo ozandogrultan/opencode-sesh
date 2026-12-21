@@ -110,6 +110,34 @@ await check("picker preview 44x24 keeps metadata and the back hint", async () =>
   } finally { harness.close() }
 })
 
+await check("picker preview opens at the newest match and follows the search", async () => {
+  const messages = [
+    { role: "user", text: "needle asked first" },
+    { role: "assistant", text: `${"filler line\n".repeat(60)}the needle answer` },
+    ...Array.from({ length: 20 }, (_, i) => ({ role: "assistant", text: `newer reply ${i}` })),
+  ]
+  for (const [width, height] of [[100, 40], [44, 24], [30, 12]]) {
+    const harness = await createHarness({ width, height, sessions, source, transcript: "the needle answer", messages })
+    try {
+      await harness.show(await harness.command("sesh"), width - 2)
+      await harness.setup.mockInput.typeText("needle")
+      harness.press("alt+p")
+      await new Promise((resolve) => setTimeout(resolve, 250))
+      for (let i = 0; i < 4; i++) await harness.setup.flush()
+      let frame = harness.setup.captureCharFrame()
+      assert.match(frame, /↳ .*needle/, "match excerpt\n" + frame)
+      assert.equal(frame.includes("newest of 2"), width >= 44, frame)
+      assert.ok(!frame.includes("newer reply"), "newer messages are skipped\n" + frame)
+      if (width >= 44) assert.ok(frame.includes("esc back"), frame)
+      for (let i = 0; i < 6; i++) harness.setup.mockInput.pressBackspace()
+      await new Promise((resolve) => setTimeout(resolve, 250))
+      for (let i = 0; i < 4; i++) await harness.setup.flush()
+      frame = harness.setup.captureCharFrame()
+      assert.ok(!/↳|newest of/.test(frame), "clearing the search restores the plain preview\n" + frame)
+    } finally { harness.close() }
+  }
+})
+
 await check("picker transcript excerpts retain an ellipsis on narrow screens", async () => {
   const harness = await createHarness({ width: 60, height: 24, sessions, source,
     transcript: "needle " + "a long transcript excerpt with more words than the line can fit ".repeat(8) })

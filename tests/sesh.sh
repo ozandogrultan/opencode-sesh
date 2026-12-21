@@ -386,6 +386,43 @@ sqlite3 "$SESH_DB" < "$fixture/toolheavy.sql"
 "$preview" "$p2_state" 'ses_toolheavy' > "$fixture/toolheavy.preview"
 grep -Fq 'preview_text_before_limit' "$fixture/toolheavy.preview"
 
+# 13b. A search opens the preview at the newest matching message, however old.
+match_db="$fixture/match.db"; match_state="$fixture/match-state"
+sqlite3 "$match_db" < "$PACKAGE_DIR/tests/fixture-v2.sql"
+sqlite3 "$match_db" <<'SQL'
+INSERT INTO session_v2 (id, directory, title, time_created, time_updated, parent_id) VALUES ('ses_match', '/work/m', 'Match', 1, 1, '');
+INSERT INTO session_message VALUES ('mm0', 'ses_match', 'user', 0, 1, 1, '{"text":"first Zebra.* question"}');
+INSERT INTO session_message SELECT 'mm1', 'ses_match', 'user', 1, 1, 1, json_object('text', replace(printf('%400s', ''), ' ', 'é ') || char(10) || '```js' || char(10) || replace(printf('%60s', ''), ' ', 'code' || char(10)) || 'zebra.* here' || char(10) || '```');
+WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+INSERT INTO session_message SELECT 'mm' || i, 'ses_match', 'user', i, 1, 1, json_object('text', 'later ' || i) FROM n;
+SQL
+SESH_DB="$match_db" SESH_CACHE_DIR="$fixture/match-cache" "$list" --refresh --state-dir "$match_state" > /dev/null
+match_preview() { SESH_DB="$match_db" "$preview" "$match_state" ses_match "$1" > "$fixture/match.preview"; }
+match_preview 'dir:work ZEBRA.*'
+[ "$(head -7 "$fixture/match.preview")" = "$(printf 'Newest of 2 matching messages\n\n# You\n\n…\n\n```js')" ] || { head -20 "$fixture/match.preview" >&2; exit 1; }
+grep -Fq "$(printf '\033[7mzebra.*\033[27m here')" "$fixture/match.preview"
+grep -Fq "$(printf 'first \033[7mZebra.*\033[27m question')" "$fixture/match.preview"
+if grep -Fq later "$fixture/match.preview"; then echo 'preview shows messages newer than the match' >&2; exit 1; fi
+# Highlighting never touches the renderer's own escape sequences.
+cat > "$fixture/glow" <<'SH'
+#!/bin/sh
+esc=$(printf '\033'); sed "s/\([^ ]*\)/$esc[38;5;252m\1$esc[0m/"
+printf '\033]8;;https://example.test/x\033\\link\033]8;;\033\\\n'
+SH
+chmod +x "$fixture/glow"
+for match_query in e example 3 38 m '[' ';' '"  "' 'zebra.* here'; do
+  SESH_GLOW="$fixture/glow" match_preview "$match_query"
+  grep -Fq "$(printf '\033]8;;https://example.test/x\033\\')" "$fixture/match.preview" || { echo "highlighting '$match_query' broke a link" >&2; exit 1; }
+  if sed "s/$(printf '\033')\[[0-9;]*m//g" "$fixture/match.preview" | grep -v ']8;;' | grep -q "$(printf '\033')"; then
+    echo "highlighting '$match_query' broke an escape sequence" >&2; exit 1
+  fi
+done
+grep -Fq "$(printf '\033[7m')" "$fixture/match.preview"
+for match_query in '' 'dir:work' 'nothing matches this' 'Match'; do
+  match_preview "$match_query"
+  [ "$(sed -n 3p "$fixture/match.preview")" = 'later 300' ] || { echo "preview for '$match_query' does not start at the newest message" >&2; exit 1; }
+done
+
 # 14. A long single message renders without a SIGPIPE-blanked preview (P2).
 seq 1 1000 | sed 's/^/longline /' > "$fixture/long.txt"
 jq -Rn --rawfile t "$fixture/long.txt" '{type:"text",text:$t}' > "$fixture/long-part.json"

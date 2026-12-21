@@ -127,7 +127,7 @@ cache_cmd="$q_worker render --state-dir $q_state --query {q} --selected-id {6}"
 # matters: a transform-* action placed AFTER reload/reload-sync in the chain
 # leaves the list empty, so the header is always transformed first.
 header_cmd="$q_list --header --state-dir $q_state"
-preview_cmd="if [ -f $q_state/help ]; then $q_shortcuts; else $q_preview $q_state {2}; fi"
+preview_cmd="if [ -f $q_state/help ]; then $q_shortcuts; else $q_preview $q_state {2} {q}; fi"
 help_bind="?:transform:[ -z {q} ] && ( [ -f $q_state/help ] && rm -f $q_state/help && echo hide-preview || ( : > $q_state/help && echo show-preview+refresh-preview ) ) || echo 'put(?)'"
 toggle_cmd="$q_list --toggle-scope --wait-lock 12 --state-dir $q_state >/dev/null"
 delete_cmd="$q_delete $q_state {2}"

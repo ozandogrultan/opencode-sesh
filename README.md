@@ -42,7 +42,8 @@ picker, or add `"opencode-sesh"` to `plugins` for the TUI panel
   stays clean.
 - **Transcript preview.** Ctrl-P in the terminal picker or Option-P in the TUI
   shows the most recent messages first, rendered as Markdown (with `glow` in
-  the terminal if you have it).
+  the terminal if you have it). While you search, it opens at the newest
+  message that matches.
 - **Resume in place.** Enter runs `opencode --session <id>` in the session's
   own directory. Ctrl-F forks instead. The session opens in the same terminal,
   and exiting opencode returns to the picker — no tabs, panes, or window management.

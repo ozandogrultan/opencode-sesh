@@ -331,6 +331,14 @@ clear a dialog (`forkEntry` checks `alive`).
   selection without recentering it.
   Option-P previews in a full-size overlay over the picker; Esc first closes the
   preview, then the picker on the next press.
+- **Previews start at the match; they do not scroll to it.** With free text in
+  the query, both previews begin at the newest message containing it, at most
+  three lines before its last occurrence, then continue with older messages
+  (`previewFromMatch` in the TUI, `from_match` in `bin/sesh-preview.sh`; change
+  both together, `tests/tui.mjs` compares them). List excerpts show the newest
+  match too. The TUI reads the whole transcript through the DB worker and
+  falls back to the API. Text that only matches the title, or spans two
+  messages, gets the plain newest-first preview.
 - An inline `<input>` in a slot does **not** receive keyboard focus. Sidebar and
   home search capture typed text from the keypress stream while active
   (`captureSearchInput`: a prepended listener that appends `event.sequence`

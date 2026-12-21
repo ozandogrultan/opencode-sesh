@@ -343,6 +343,20 @@ exec {shlex.quote(self.env["SESH_SQLITE"])} "$@"
     def test_final_session_disappearance_is_non_actionable(self):
         self.disappearance(final=True)
 
+    def test_preview_opens_at_match_and_follows_query(self):
+        self.add_message("beta", "user", 1, {"text": "the needle question"})
+        for seq in range(2, 260):
+            self.add_message("beta", "user", seq, {"text": f"later {seq}"})
+        self.start("--query", "needle")
+        self.key(b"\x10")
+        self.until(lambda: b"1 matching message" in self.screen)
+        self.assertNotIn(b"later 259", self.screen)
+        # fzf ignores input while a tracked reload is in flight.
+        for key in [b"\x7f"] * 6 + [b"b", b"e"]:
+            self.key(key)
+            self.settle()
+        self.until(lambda: b"later 259" in self.screen)
+
     def test_ctrl_f_accepts_as_fork(self):
         self.start("--query", "auth", "--print")
         self.key(b"\x06")

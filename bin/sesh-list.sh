@@ -14,6 +14,7 @@ SCOPE_SET=0
 REFRESH=0
 REFRESH_ONLY=0
 HEADER=0
+SEARCH_TEXT=0
 WAIT_LOCK=0
 TOGGLE_SCOPE=0
 INCLUDE_ARCHIVED=0
@@ -22,7 +23,7 @@ STATE_DIR=''
 QUERY=''
 SELECTED_ID=''
 SCOPE_CWD=''
-usage() { echo "usage: ${0##*/} [--refresh [--refresh-only]] [--header] [--wait-lock SECONDS] --state-dir DIR [--cwd] [--limit N] [--archived] [--toggle-scope] [--query TEXT]" >&2; }
+usage() { echo "usage: ${0##*/} [--refresh [--refresh-only]] [--header] [--search-text] [--wait-lock SECONDS] --state-dir DIR [--cwd] [--limit N] [--archived] [--toggle-scope] [--query TEXT]" >&2; }
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --wait-lock|--state-dir|--limit|--query|--selected-id)
@@ -32,6 +33,7 @@ while [ "$#" -gt 0 ]; do
     --refresh) REFRESH=1 ;;
     --refresh-only) REFRESH=1; REFRESH_ONLY=1 ;;
     --header) HEADER=1 ;;
+    --search-text) SEARCH_TEXT=1 ;;
     --wait-lock) WAIT_LOCK=${2:-}; shift ;;
     --state-dir) STATE_DIR=${2:-}; shift ;;
     --cwd) SCOPE_CWD=$PWD; SCOPE_SET=1 ;;
@@ -576,6 +578,10 @@ refresh() {
 }
 
 if [ "$HEADER" = 1 ]; then header; exit 0; fi
+# The query without its filters, for the preview.
+if [ "$SEARCH_TEXT" = 1 ]; then
+  exec "$JQ_BIN" -nr --arg query "$QUERY" "${QUERY_JQ}"'$query | parse_query((now * 1000 | floor)) | .free'
+fi
 if [ "$REFRESH" = 1 ] || [ "$TOGGLE_SCOPE" = 1 ]; then refresh; fi
 [ "$REFRESH_ONLY" = 1 ] && exit 0
 render

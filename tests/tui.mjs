@@ -49,7 +49,7 @@ function loadDataLayer(readExtraction = async () => { throw new Error("no local 
     "setTimeout",
     "setInterval", "clearInterval", "POLL_MS", "existsSync", "spawnSync", "spawn", "stringWidth",
     `${js}
-    return { fetchEntries, buildSearchIndex, buildSearchIndexRemote, createSessionPoll, resolveDbPath, openInCmuxWorkspace, inCmux, errorReason, withReason, fitDir, contextMenuWindow, SESSION_PAGE_LIMIT, SESSION_MAX, REMOTE_CONCURRENCY, TRANSCRIPT_BATCH, newestFirst, sidebarMarker, parseSearchQuery, titleHighlightQuery, dirMatches, cutoffLabel, transcriptMatchExcerpt, filterPickerEntries, queryWaitingDetails, createDbClient, DB_WORKER_SOURCE, costRowsQuery, contextMenuItems, contextMenuBox, createContextMenu, TRANSCRIPT_BATCH_BYTES, transcriptCache, clearTranscriptCache, homeDirLabels, queryRunningIds, createRunningState }`,
+    return { fetchEntries, buildSearchIndex, buildSearchIndexRemote, createSessionPoll, resolveDbPath, openInCmuxWorkspace, inCmux, errorReason, withReason, fitDir, contextMenuWindow, SESSION_PAGE_LIMIT, SESSION_MAX, REMOTE_CONCURRENCY, TRANSCRIPT_BATCH, newestFirst, sidebarMarker, parseSearchQuery, titleHighlightQuery, dirMatches, cutoffLabel, previewFromMatch, queryTranscriptMessages, transcriptMatchExcerpt, filterPickerEntries, queryWaitingDetails, createDbClient, DB_WORKER_SOURCE, costRowsQuery, contextMenuItems, contextMenuBox, createContextMenu, TRANSCRIPT_BATCH_BYTES, transcriptCache, clearTranscriptCache, homeDirLabels, queryRunningIds, createRunningState }`,
   )
   return factory(
     readExtraction,
@@ -1406,11 +1406,17 @@ function makeApi(sessions, { latency = 0 } = {}) {
   const inline = await data.buildSearchIndex(never, entries, undefined, undefined, run, new Map())
   assert.equal(inline.get("ses_p1"), `ses_p1 /p ask first second again ${filler}`)
   assert.equal(batches, 2)
+  const previewMessages = await data.queryTranscriptMessages(run, "ses_p1")
+  assert.deepEqual(previewMessages, [
+    { role: "user", text: "ask" }, { role: "assistant", text: "first\nsecond" }, { role: "user", text: "again" }, { role: "assistant", text: filler },
+  ])
   sqlite.exec(readFileSync(join(root, "tests/fixture-parts.sql"), "utf8"))
   batches = 0
   const partsRun = (sql, params) => run(sql, params)
   assert.deepEqual(await data.buildSearchIndex(never, entries, undefined, undefined, partsRun, new Map()), inline)
   assert.equal(batches, 2, "session_part text bounds batches")
+  assert.deepEqual(await data.queryTranscriptMessages(partsRun, "ses_p1"), previewMessages, "previews read both layouts alike")
+  assert.deepEqual(await data.queryTranscriptMessages(partsRun, "bad id"), [])
   sqlite.close()
 }
 
@@ -1872,6 +1878,41 @@ function makeApi(sessions, { latency = 0 } = {}) {
   const generated = Array.from({ length: 3000 }, () => Array.from({ length: 1 + random(9) }, () => parts[random(parts.length)]).join(""))
   const parsed = viaJq(generated)
   generated.forEach((query, i) => assert.deepEqual(parsed[i], viaTui(query), `parity: ${JSON.stringify(query)}`))
+
+  // Previews start at the newest matching message.
+  const { previewFromMatch } = data
+  const talk = [{ role: "user", text: "old Needle" }, { role: "assistant", text: "reply" }, { role: "user", text: "new needle here" }, { role: "assistant", text: "latest" }]
+  const found = previewFromMatch(talk, "needle")
+  assert.deepEqual(found, { messages: talk.slice(0, 3), excerpt: "new needle here", count: 2 })
+  assert.equal(previewFromMatch(talk, "absent"), undefined)
+  assert.equal(previewFromMatch(talk, ""), undefined)
+  const cut = (text) => previewFromMatch([{ text }], "needle").messages[0].text
+  assert.equal(cut("needle " + "é🙂 ".repeat(200) + "line one\nneedle end"), "…\n\nneedle end")
+  assert.equal(cut("x".repeat(400) + "\n```js\n" + "const a = 1\n".repeat(30) + "needle()\n```").split("\n").slice(0, 4).join("|"), "…||```js|const a = 1")
+  assert.ok(cut("y".repeat(900) + "needle").endsWith("yneedle"))
+  assert.equal(cut("a\nb\nc\nneedle"), "a\nb\nc\nneedle")
+  assert.equal(cut("a\nb\nc\nd\ne\nneedle"), "…\n\nc\nd\ne\nneedle")
+
+  assert.equal(cut("İ".repeat(400) + " needle end"), "…\n\nneedle end")
+  assert.match(data.transcriptMatchExcerpt("T /w " + "İ".repeat(200) + " needle", { title: "T", dir: "/w" }, "needle"), /needle$/)
+
+  // The terminal preview cuts at the same places.
+  const cutFilter = readFileSync(join(root, "bin/sesh-preview.sh"), "utf8").match(/  def from_match:[\s\S]*?\n      end;\n/)?.[0]
+  assert.ok(cutFilter, "from_match not found in sesh-preview.sh")
+  const pieces = ["\n", " ", "é🙂", "word", "needle", "Needle", "\n```js\n", "\n~~~\n", "x".repeat(90), "\n\n"]
+  let cutSeed = 7
+  const pick = (n) => (cutSeed = (cutSeed * 48271) % 2147483647) % n
+  const texts = Array.from({ length: 2000 }, () => `${Array.from({ length: pick(40) }, () => pieces[pick(pieces.length)]).join("")}needle tail`)
+  const cutRun = spawnSync(process.env.SESH_JQ || "jq", ["-c", "--arg", "needle", "needle", `${cutFilter} map(from_match)`],
+    { input: JSON.stringify(texts), encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })
+  assert.equal(cutRun.status, 0, cutRun.stderr)
+  const points = (text) => [...text].length
+  JSON.parse(cutRun.stdout).forEach((text, i) => {
+    // 160 counts characters in jq and UTF-16 units here, so only plain text must agree exactly.
+    if (points(texts[i]) === texts[i].length) assert.equal(text, cut(texts[i]), JSON.stringify(texts[i]))
+    assert.ok(text.endsWith("needle tail"))
+  })
+  assert.equal(data.transcriptMatchExcerpt("T /w needle first " + "z ".repeat(80) + "needle last", { title: "T", dir: "/w" }, "needle").endsWith("needle last"), true, "the excerpt shows the newest match")
 
   // Home paths match the same directories in both pickers.
   const dirCases = [
