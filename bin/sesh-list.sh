@@ -58,6 +58,73 @@ OPENCODE_BIN=${SESH_OPENCODE:-opencode}
 CACHE_DIR=${SESH_CACHE_DIR:-"${XDG_CACHE_HOME:-"$HOME/.cache"}/sesh"}
 EXTRACTIONS="$CACHE_DIR/extractions"
 
+# Search grammar, kept in lockstep with parseSearchQuery in the TUI panel
+# (tests/tui.mjs runs both). Quotes are removed only when they wrap a filter
+# value or the entire free text; an unclosed quote makes the rest literal.
+# Invalid filters stay literal. Whitespace is ASCII-only so both engines agree.
+read -r -d '' QUERY_JQ <<'JQ' || true
+def ws: " \t\n\r\f\u000b";
+def quoted_re: "\"(?:[^\"\\\\]|\\\\[\\s\\S])*\"";
+def closed_re: "(?:" + quoted_re + "|[^\"" + ws + "])+";
+def unquote:
+  if test("\\A" + quoted_re + "\\z") then .[1:-1] | gsub("\\\\(?<c>[\"\\\\])"; .c) else . end;
+def query_tokens:
+  [scan(closed_re + "(?=[" + ws + "]|\\z)|[^" + ws + "][\\s\\S]*")];
+def parse_date_cutoff($now_ms):
+  ascii_downcase as $v
+  | if ($v | test("\\A(?:19[7-9][0-9]|[2-9][0-9]{3})-[0-9]{2}-[0-9]{2}\\z")) then
+      (try (($v + "T00:00:00Z") | fromdateiso8601 | floor) catch null) as $secs
+      | if $secs != null and ($secs | strftime("%Y-%m-%d")) == $v then $secs * 1000 else null end
+    elif ($v | test("\\A[0-9]+[mhdw]\\z")) then
+      ($v[:-1] | tonumber) as $n
+      | {m: 60000, h: 3600000, d: 86400000, w: 604800000}[$v[-1:]] as $unit
+      | if $n > 999999999 then null else $now_ms - $n * $unit end
+    else null end;
+def parse_filter_token($now_ms):
+  . as $token
+  | {kind: "text", value: $token} as $text
+  | if ($token | test("\\A[A-Za-z]+:") and test("\\A" + closed_re + "\\z")) then
+      ($token | index(":")) as $at
+      | ($token[:$at] | ascii_downcase) as $k
+      | ($token[$at + 1:] | unquote | ascii_downcase) as $v
+      | if ($k == "dir" or $k == "title") and ($v | test("[^" + ws + "]")) then {kind: $k, value: $v}
+        elif $k == "is" and $v == "pinned" then {kind: "pinned"}
+        elif $k == "after" or $k == "before" then
+          ($v | parse_date_cutoff($now_ms)) as $cutoff
+          | if $cutoff != null then {kind: $k, cutoff: $cutoff} else $text end
+        else $text end
+    else $text end;
+def has_filters:
+  (.dirs | length) > 0 or (.titles | length) > 0 or .pinned or (.afters | length) > 0 or (.befores | length) > 0;
+def parse_query($now_ms):
+  (capture("\\A[" + ws + "]*(?<q>[^" + ws + "](?:[\\s\\S]*[^" + ws + "])?)").q // "") as $raw
+  | reduce ($raw | query_tokens[]) as $token (
+    {free: [], dirs: [], titles: [], pinned: false, afters: [], befores: []};
+    ($token | parse_filter_token($now_ms)) as $f
+    | if $f.kind == "dir" then .dirs += [$f.value]
+      elif $f.kind == "title" then .titles += [$f.value]
+      elif $f.kind == "pinned" then .pinned = true
+      elif $f.kind == "after" then .afters += [$f.cutoff]
+      elif $f.kind == "before" then .befores += [$f.cutoff]
+      else .free += [$f.value] end
+  )
+  | .free = ((if (.free | length) == 1 then (.free[0] | unquote)
+      elif has_filters then (.free | join(" "))
+      else $raw end) | ascii_downcase);
+def query_active:
+  .free != "" or has_filters;
+def matches_parsed($f; $pins):
+  . as $s
+  | (($s.updatedEpoch // 0) * 1000) as $updated
+  | ($f.free == "" or (($s.searchText // "") | contains($f.free)))
+    and (reduce $f.dirs[] as $d (true; . and (($s.cwd // "") | ascii_downcase | contains($d))))
+    and (reduce $f.titles[] as $t (true; . and (($s.title // "") | ascii_downcase | contains($t))))
+    and (($f.pinned | not) or (($pins.sessions | index($s.sessionId)) != null))
+    and (reduce $f.afters[] as $c (true; . and $updated >= $c))
+    and (reduce $f.befores[] as $c (true; . and $updated < $c));
+JQ
+
+
 # The picker shows ALL sessions across every directory by default; --cwd (or
 # the Ctrl-G toggle) narrows to one. Scope and limit apply at assembly time,
 # so metadata always covers the whole database and cache pruning is safe.
@@ -175,7 +242,11 @@ render() {
 # when filtered out so jq can distinguish it from a deleted session.
 filter_snapshot() {
   local needle
-  needle=$("$JQ_BIN" -nr --arg q "$QUERY" '$q | ascii_downcase | tojson | .[1:-1]') || return 1
+  needle=$("$JQ_BIN" -nr --arg query "$QUERY" "${QUERY_JQ}"'
+    ($query | parse_query((now * 1000 | floor))) as $f
+    | if ($f.free | length) > 0 then ($f.free | tojson | .[1:-1]) else empty end') || return 1
+  # Filter-only queries have no free-text prefilter; jq will narrow the snapshot.
+  if [ -z "$needle" ]; then cat "$SNAPSHOT"; return 0; fi
   local patterns=(-e "$needle")
   if valid_session_id "$SELECTED_ID"; then
     patterns+=(-e "\"sessionId\":\"$SELECTED_ID\"")
@@ -184,7 +255,7 @@ filter_snapshot() {
 }
 
 render_rows() {
-    "$JQ_BIN" -sr --argjson pins "$("${BASH_SOURCE[0]%/*}/sesh-pins.sh" read)" --arg green "$GREEN" --arg cyan "$CYAN" --arg gray "$GRAY" --arg magenta "$MAGENTA" --arg red "$RED" --arg bold "$BOLD" --arg yellow "$YELLOW" --arg reset "$RESET" --arg query "$QUERY" --arg home "$HOME" --arg cwd "$PWD" --arg selected "$SELECTED_ID" '
+    "$JQ_BIN" -sr --argjson pins "$("${BASH_SOURCE[0]%/*}/sesh-pins.sh" read)" --arg green "$GREEN" --arg cyan "$CYAN" --arg gray "$GRAY" --arg magenta "$MAGENTA" --arg red "$RED" --arg bold "$BOLD" --arg yellow "$YELLOW" --arg reset "$RESET" --arg query "$QUERY" --arg home "$HOME" --arg cwd "$PWD" --arg selected "$SELECTED_ID" "${QUERY_JQ}"'
       def ago($epoch):
         ((now - ($epoch | tonumber)) | floor) as $s
         | if $s < 60 then "now" elif $s < 3600 then "\($s / 60 | floor)m" elif $s < 86400 then "\($s / 3600 | floor)h" else "\($s / 86400 | floor)d" end;
@@ -193,7 +264,11 @@ render_rows() {
       # Non-actionable rows: an empty field 2 makes Enter/Ctrl-F/Ctrl-X no-ops,
       # and the unique id keeps fzf from falling back to a neighbouring session.
       def notice_row($msg; $id): (["", "", "unknown", ($yellow + $msg + $reset), "", $id] | @tsv);
-      # Preserve a vanished selection so the picker keeps its identity instead
+      (now * 1000 | floor) as $now_ms
+      | ($query | parse_query($now_ms)) as $f
+      | ($f | query_active) as $active
+      | ($f.free) as $q
+      | # Preserve a vanished selection so the picker keeps its identity instead
       # of jumping to a different session; keep it until the user moves away.
       (if ($selected | test("^ses_[A-Za-z0-9]+$")) and (any(.sessionId == $selected) | not)
        then notice_row("Selected session is no longer available; choose another session"; $selected)
@@ -201,10 +276,9 @@ render_rows() {
       # An empty result set must say so: with the info line hidden and an empty
       # preview, a filtered-to-nothing list is otherwise an indistinguishable
       # blank screen.
-      (($query | ascii_downcase) as $q
-      | [.[] | select($q == "" or (.searchText | contains($q)))] as $matched
+      ([.[] | select(matches_parsed($f; $pins))] as $matched
       | (if ($matched | length) == 0
-         then notice_row(if $q == "" then "No sessions in this store" else "No sessions match \"" + $query + "\"" end; "notice:no-match")
+         then notice_row(if ($active | not) then "No sessions in this store" else "No sessions match \"" + $query + "\"" end; "notice:no-match")
          else empty end),
         ($matched
        | group_by(.cwd)
@@ -215,7 +289,7 @@ render_rows() {
        | map({cwd: .[0].cwd, updated: (map(.updatedEpoch) | max),
               pinDirectory: (.[0].cwd as $dir | $pins.directories | index($dir) != null),
               pinSession: (any(.[]; .sessionId as $id | $pins.sessions | index($id) != null)),
-              current: (($q != "") and (.[0].cwd == $cwd)),
+              current: ($active and (.[0].cwd == $cwd)),
               titleHit: (($q != "") and any(.[]; (.title | ascii_downcase | contains($q)))),
               items: (sort_by([(.sessionId as $id | $pins.sessions | index($id) != null),
                                (if $q != "" then (.title | ascii_downcase | contains($q)) else false end),

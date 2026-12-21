@@ -4,6 +4,7 @@
 // concurrency, and progress reporting. The panel is TSX, so the pure data
 // functions are extracted and evaluated with stubbed client/readFile.
 import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
 import { readFileSync } from "node:fs"
 import * as fs from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -48,7 +49,7 @@ function loadDataLayer(readExtraction = async () => { throw new Error("no local 
     "setTimeout",
     "setInterval", "clearInterval", "POLL_MS", "existsSync", "spawnSync", "spawn", "stringWidth",
     `${js}
-    return { fetchEntries, buildSearchIndex, buildSearchIndexRemote, createSessionPoll, resolveDbPath, openInCmuxWorkspace, inCmux, errorReason, withReason, fitDir, contextMenuWindow, SESSION_PAGE_LIMIT, SESSION_MAX, REMOTE_CONCURRENCY, TRANSCRIPT_BATCH, newestFirst, sidebarMarker, transcriptMatchExcerpt, filterPickerEntries, queryWaitingDetails, createDbClient, DB_WORKER_SOURCE, costRowsQuery, contextMenuItems, contextMenuBox, createContextMenu, TRANSCRIPT_BATCH_BYTES, transcriptCache, clearTranscriptCache, homeDirLabels, queryRunningIds, createRunningState }`,
+    return { fetchEntries, buildSearchIndex, buildSearchIndexRemote, createSessionPoll, resolveDbPath, openInCmuxWorkspace, inCmux, errorReason, withReason, fitDir, contextMenuWindow, SESSION_PAGE_LIMIT, SESSION_MAX, REMOTE_CONCURRENCY, TRANSCRIPT_BATCH, newestFirst, sidebarMarker, parseSearchQuery, titleHighlightQuery, transcriptMatchExcerpt, filterPickerEntries, queryWaitingDetails, createDbClient, DB_WORKER_SOURCE, costRowsQuery, contextMenuItems, contextMenuBox, createContextMenu, TRANSCRIPT_BATCH_BYTES, transcriptCache, clearTranscriptCache, homeDirLabels, queryRunningIds, createRunningState }`,
   )
   return factory(
     readExtraction,
@@ -1635,6 +1636,203 @@ function makeApi(sessions, { latency = 0 } = {}) {
     assert.match(segment, /if \(confirmTimer\) clearTimeout\(confirmTimer\)/)
   }
   assert.match(source, /onCleanup\(disposePickerKey\)/)
+}
+
+// Structured search filter parser and matcher regressions.
+{
+  const data = loadDataLayer()
+  const now = Date.UTC(2026, 11, 21, 12, 0, 0) // 2026-12-21T12:00:00Z
+  const parse = (q) => data.parseSearchQuery(q, now)
+
+  // Empty and whitespace queries remain inactive.
+  assert.deepEqual(parse(""), { raw: "", active: false, hasFilters: false, text: "", dirs: [], titles: [], after: [], before: [], pinned: false })
+  assert.equal(parse("   ").active, false)
+  assert.equal(parse('""').active, false)
+
+  // Queries without filters preserve internal whitespace and inner quotes.
+  assert.deepEqual(parse("Hello   World"), { raw: "Hello   World", active: true, hasFilters: false, text: "hello   world", dirs: [], titles: [], after: [], before: [], pinned: false })
+  assert.equal(parse('alpha  "Beta Gamma"  delta').text, 'alpha  "beta gamma"  delta')
+  assert.equal(parse('"dir:my project"').text, "dir:my project")
+  assert.equal(parse('"dir:my project"').hasFilters, false)
+
+  // Quotes and \" / \\ escapes inside quoted operator values.
+  const escaped = parse('DIR:"My \\"App\\" \\\\ src" TITLE:"Fix Bug" IS:PINNED')
+  assert.deepEqual(escaped.dirs, ['my "app" \\ src'])
+  assert.deepEqual(escaped.titles, ["fix bug"])
+  assert.equal(escaped.pinned, true)
+  assert.equal(escaped.text, "")
+  assert.equal(escaped.hasFilters, true)
+  assert.equal(escaped.active, true)
+  assert.deepEqual(parse('dir:"trail\\\\"').dirs, ["trail\\"])
+
+  // Unclosed quotes fall back to literal bare text from the token start.
+  const unclosedOp = parse('dir:"unclosed phrase')
+  assert.equal(unclosedOp.hasFilters, false)
+  assert.deepEqual(unclosedOp.dirs, [])
+  assert.equal(unclosedOp.text, 'dir:"unclosed phrase')
+  const unclosedTail = parse('first "second third')
+  assert.equal(unclosedTail.hasFilters, false)
+  assert.equal(unclosedTail.text, 'first "second third')
+
+  // Relative and ISO dates with real calendar validation.
+  assert.deepEqual(parse("AFTER:30m BEFORE:2H").after, [now - 30 * 60_000])
+  assert.deepEqual(parse("AFTER:30m BEFORE:2H").before, [now - 2 * 3_600_000])
+  assert.deepEqual(parse("after:3d before:1w").after, [now - 3 * 86_400_000])
+  assert.deepEqual(parse("after:3d before:1w").before, [now - 7 * 86_400_000])
+  assert.deepEqual(parse("after:2024-02-29").after, [Date.UTC(2024, 1, 29)])
+  assert.deepEqual(parse("before:2026-12-21").before, [Date.UTC(2026, 11, 21)])
+
+  // Invalid or unknown tokens remain literal bare text.
+  for (const literal of ["foo:bar", "dir:", 'dir:""', 'dir:"  "', "title:", "is:other", "after:bad", "before:2026-02-29", "after:2026-04-31", "after:2026-13-01", "before:2026-00-10", "after:-1d"]) {
+    const parsed = parse(literal)
+    assert.equal(parsed.hasFilters, false, literal)
+    assert.equal(parsed.text, literal.toLowerCase(), literal)
+  }
+
+  // Matcher semantics: dir vs title, pinned session vs directory pin, AND,
+  // after inclusive (>=), before exclusive (<), filter-only and composition.
+  const tOld = Date.UTC(2026, 11, 10, 0, 0, 0)
+  const tMid = Date.UTC(2026, 11, 15, 0, 0, 0)
+  const tNew = Date.UTC(2026, 11, 20, 0, 0, 0)
+  const entries = [
+    { id: "ses_a", title: "Auth flow", dir: "/work/api-service", group: "api-service", updated: tMid },
+    { id: "ses_b", title: "api-service notes", dir: "/work/docs", group: "docs", updated: tNew },
+    { id: "ses_c", title: "Auth cleanup", dir: "/work/my app", group: "my app", updated: tOld },
+    { id: "ses_d", title: "UI polish", dir: "/work/web", group: "web", updated: tMid },
+  ]
+  const index = new Map([
+    ["ses_a", "Auth flow /work/api-service mentioned widgets and auth token"],
+    ["ses_b", "api-service notes /work/docs mentioned auth flow inside transcript"],
+    ["ses_c", "Auth cleanup /work/my app mentioned widgets"],
+    ["ses_d", "UI polish /work/web mentioned unrelated text"],
+  ])
+  const filter = (filters, waiting = new Set(), pinned = []) =>
+    data.filterPickerEntries(entries, { waitingOnly: false, pinnedOnly: false, ...filters }, index, waiting, pinned, now).map((e) => e.id)
+
+  assert.deepEqual(filter({ query: "dir:api-service" }), ["ses_a"])
+  assert.deepEqual(filter({ query: "title:api-service" }), ["ses_b"])
+  assert.deepEqual(filter({ query: 'dir:"my app"' }), ["ses_c"])
+  // Pinned filter checks session pins only, never directory pins.
+  assert.deepEqual(filter({ query: "is:pinned" }, new Set(), ["ses_a"]), ["ses_a"])
+  assert.deepEqual(filter({ query: "is:pinned" }, new Set(), []), [])
+  // after is inclusive (>=), before is exclusive (<).
+  assert.deepEqual(filter({ query: "after:2026-12-15" }), ["ses_a", "ses_b", "ses_d"])
+  assert.deepEqual(filter({ query: "before:2026-12-15" }), ["ses_c"])
+  assert.deepEqual(filter({ query: "after:2026-12-15 before:2026-12-20" }), ["ses_a", "ses_d"])
+  assert.deepEqual(filter({ query: "after:6d before:24h" }), ["ses_b"])
+  // Multiple filters AND together with free text and Option-W/K/scope.
+  assert.deepEqual(filter({ query: "dir:api title:auth widgets" }), ["ses_a"])
+  assert.deepEqual(filter({ query: "dir:api dir:service title:auth title:flow" }), ["ses_a"])
+  assert.deepEqual(filter({ query: "dir:api title:cleanup" }), [])
+  assert.deepEqual(filter({ query: "title:auth", scope: "api-service" }), ["ses_a"])
+  assert.deepEqual(filter({ query: "title:auth", waitingOnly: true }, new Set(["ses_c"])), ["ses_c"])
+  assert.deepEqual(filter({ query: "title:auth", pinnedOnly: true }, new Set(), ["ses_a"]), ["ses_a"])
+  assert.deepEqual(filter({ query: "title:auth is:pinned", waitingOnly: true }, new Set(["ses_a"]), ["ses_c"]), [])
+
+  // Excerpts stay disabled for filter-only queries, even when text appears in transcript.
+  assert.equal(data.transcriptMatchExcerpt(index.get("ses_b"), entries[1], "title:auth"), undefined)
+  assert.equal(data.transcriptMatchExcerpt(index.get("ses_a"), entries[0], "dir:api"), undefined)
+  assert.equal(data.transcriptMatchExcerpt(index.get("ses_a"), entries[0], "is:pinned"), undefined)
+  assert.equal(data.transcriptMatchExcerpt(index.get("ses_a"), entries[0], "after:2026-12-01"), undefined)
+  assert.equal(data.transcriptMatchExcerpt(index.get("ses_a"), entries[0], "before:2026-12-31"), undefined)
+  // Mixed filter + free text still extracts excerpt for the free text phrase only.
+  assert.match(data.transcriptMatchExcerpt(index.get("ses_a"), entries[0], "title:auth widgets"), /widgets/)
+
+  // Title highlighting picks free text or a title filter term, never raw operator syntax.
+  assert.equal(data.titleHighlightQuery("Auth flow", parse("dir:api auth")), "auth")
+  assert.equal(data.titleHighlightQuery("Auth flow", parse("title:auth")), "auth")
+  assert.equal(data.titleHighlightQuery("Auth flow", parse("dir:api")), "")
+  assert.equal(data.titleHighlightQuery("dir:api literal", parse("dir:api")), "")
+  assert.equal(data.titleHighlightQuery("Auth flow", parse("is:pinned")), "")
+}
+
+// The terminal (jq) and TUI parsers implement one grammar. Run the real
+// sources over the same queries: fixed expectations first, then generated mixes.
+{
+  const data = loadDataLayer()
+  const now = Date.UTC(2026, 11, 21, 12)
+  const shell = readFileSync(new URL("../bin/sesh-list.sh", import.meta.url), "utf8")
+  const jqSource = shell.match(/QUERY_JQ <<'JQ' \|\| true\n([\s\S]*?)\nJQ\n/)?.[1]
+  assert.ok(jqSource, "QUERY_JQ not found in sesh-list.sh")
+  const viaJq = (queries) => {
+    const run = spawnSync(process.env.SESH_JQ || "jq", ["-c", "--argjson", "now", String(now),
+      `${jqSource}\nmap(parse_query($now) | {text: .free, dirs, titles, after: .afters, before: .befores, pinned})`],
+      { input: JSON.stringify(queries), encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })
+    assert.equal(run.status, 0, run.stderr)
+    const parsed = JSON.parse(run.stdout)
+    assert.equal(parsed.length, queries.length, "jq dropped a query")
+    return parsed
+  }
+  const viaTui = (query) => {
+    const { text, dirs, titles, after, before, pinned } = data.parseSearchQuery(query, now)
+    return { text, dirs, titles, after, before, pinned }
+  }
+  const day = 86_400_000
+  const cases = [
+    // Quotes inside a word are searched as typed.
+    ['console.log("x")', { text: 'console.log("x")' }],
+    ['console.log("a  b")', { text: 'console.log("a  b")' }],
+    ['"type":"text"', { text: '"type":"text"' }],
+    ['{"type"', { text: '{"type"' }],
+    ['x="1"', { text: 'x="1"' }],
+    ['"a"b"c"', { text: '"a"b"c"' }],
+    ['C\\D  e', { text: "c\\d  e" }],
+    // Quotes inside a phrase are searched as typed.
+    ['"type": "text"', { text: '"type": "text"' }],
+    ['commit -m "fix bug"', { text: 'commit -m "fix bug"' }],
+    ['dir:beta from "react"', { dirs: ["beta"], text: 'from "react"' }],
+    // Quotes around the entire free text or a filter value are removed.
+    ['dir:beta "fix  bug"', { dirs: ["beta"], text: "fix  bug" }],
+    ['"dir:foo"', { text: "dir:foo" }],
+    ['foo ""', { text: 'foo ""' }],
+    ['""', { text: "" }],
+    ['a  "B  c"  d', { text: 'a  "b  c"  d' }],
+    ['"a \\"b\\" \\\\ c"', { text: 'a "b" \\ c' }],
+    ['dir:"a \\"b\\""', { dirs: ['a "b"'] }],
+    ['dir:"a\nb"', { dirs: ["a\nb"] }],
+    ['is:"pinned"', { pinned: true }],
+    ['after:"7d"', { after: [now - 7 * day] }],
+    // Values with quotes elsewhere keep them.
+    ['dir:"a"b', { dirs: ['"a"b'] }],
+    ['dir:a"b c"', { dirs: ['a"b c"'] }],
+    // Unclosed quotes make the rest literal.
+    ['"foo\\"', { text: '"foo\\"' }],
+    ['dir:a"b', { text: 'dir:a"b' }],
+    ['dir:beta "x  title:y ', { dirs: ["beta"], text: '"x  title:y' }],
+    // Incomplete or invalid dates never disturb other filters.
+    ["dir:beta after:", { dirs: ["beta"], text: "after:" }],
+    ["dir:beta after:7", { dirs: ["beta"], text: "after:7" }],
+    ["after:7 dir:beta", { dirs: ["beta"], text: "after:7" }],
+    ["dir:beta after:2026-13-01", { dirs: ["beta"], text: "after:2026-13-01" }],
+    ["title:x before:2026-02-29", { titles: ["x"], text: "before:2026-02-29" }],
+    ["after:1899-01-01", { text: "after:1899-01-01" }],
+    ["after:1970-01-01", { after: [0] }],
+    ["after:9999999999d", { text: "after:9999999999d" }],
+    ["before:0D", { before: [now] }],
+    ["\t foo\u00a0bar \n", { text: "foo\u00a0bar" }],
+    ["title:école 日本", { titles: ["école"], text: "日本" }],
+  ]
+  const expected = cases.map(([, want]) => ({ text: "", dirs: [], titles: [], after: [], before: [], pinned: false, ...want }))
+  const fixed = viaJq(cases.map(([query]) => query))
+  cases.forEach(([query], i) => {
+    assert.deepEqual(viaTui(query), expected[i], `TUI: ${JSON.stringify(query)}`)
+    assert.deepEqual(fixed[i], expected[i], `jq: ${JSON.stringify(query)}`)
+  })
+
+  const parts = ['"', '"', "\\", " ", "  ", "\t", "\n", "a", "B", "é", "\u00a0", "\ufeff", "\u0085", ":", "dir:", "TITLE:", "is:", "pinned", "after:", "before:", "7d", "3", "W", "2024-02-29", "2026-02-30", "0001-01-01", "(", "$", "'", "🙂"]
+  let seed = 1
+  const random = (n) => (seed = (seed * 48271) % 2147483647) % n
+  const generated = Array.from({ length: 3000 }, () => Array.from({ length: 1 + random(9) }, () => parts[random(parts.length)]).join(""))
+  const parsed = viaJq(generated)
+  generated.forEach((query, i) => assert.deepEqual(parsed[i], viaTui(query), `parity: ${JSON.stringify(query)}`))
+
+  // Code snippets with quotes still find their transcript.
+  const entry = { id: "ses_code", title: "Code", dir: "/w", group: "w", updated: now }
+  const index = new Map([[entry.id, 'Code /w run console.log("x") with "type":"text" and "type": "text"']])
+  for (const query of ['console.log("x")', '"type":"text"', '"type": "text"', 'log("x") with']) {
+    assert.equal(data.filterPickerEntries([entry], { query, waitingOnly: false, pinnedOnly: false }, index, new Set(), [], now).length, 1, query)
+    assert.ok(data.transcriptMatchExcerpt(index.get(entry.id), entry, query)?.includes(query), query)
+  }
 }
 
 console.log("tui data-layer tests passed")

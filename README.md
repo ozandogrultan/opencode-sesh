@@ -173,6 +173,35 @@ recent window beside the lifetime total, so a day's work reads as a
 per-project record. Earlier history tables are included when present in the
 database, and sessions are counted only once.
 
+### Search filters
+
+Both pickers accept the same filters alongside normal search text:
+
+| Filter | Matches |
+| --- | --- |
+| `dir:opencode` or `dir:"My Project"` | Sessions whose directory contains the value |
+| `title:migration` or `title:"auth flow"` | Sessions whose title contains the value |
+| `is:pinned` | Sessions pinned individually (directory pins still affect ordering) |
+| `after:7d` | Sessions updated within the last 7 days |
+| `before:2026-12-01` | Sessions updated before 2026-12-01 00:00 UTC |
+
+Relative dates accept `m`, `h`, `d`, and `w` units; ISO dates are UTC. Multiple
+filters are combined with AND. Double quotes around a filter value or the entire
+search phrase keep its spaces and are removed; inside them, write `\"` for a
+quote and `\\` for a backslash. Quotes anywhere else, as in `console.log("x")`
+or `commit -m "fix bug"`, are searched as typed, and an unclosed quote makes the rest of the query literal. Remaining words
+form the search phrase; unknown or invalid filters are treated as literal text.
+For example:
+
+```text
+dir:"opencode-sesh" title:sidebar after:7d
+```
+
+The terminal picker searches titles and transcripts; the TUI picker also
+searches directories. Filter-only queries show every matching session; in the
+terminal picker, `--limit` applies before filters. The terminal picker ignores
+case for ASCII letters only, so `title:école` does not match `ÉCOLE` there.
+
 When searching, title matches outrank transcript-only matches and the current
 project rises, so the list answers "where was that thing I worked on" before it
 answers "what is newest". Pins still win outright.
@@ -290,6 +319,9 @@ re-flow when the terminal is resized.
 Transcript matches show a short excerpt
 under the result; the Project, Needs input, and Pinned filters combine with
 search. The picker remembers your query and filters until you restart opencode.
+The search box also accepts structured `dir:`, `title:`, `is:pinned`,
+`after:`, and `before:` filters (see [Search filters](#search-filters));
+queries made only of filters show no transcript excerpts.
 The Needs input dialog (`/sesh-needs`) shows why and how long each session has
 been waiting, oldest first. Use ↑/↓ or Ctrl-P/Ctrl-N to navigate and Enter to
 open the selected session. Press `n` there to open the next waiting session,

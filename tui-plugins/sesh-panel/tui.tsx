@@ -1359,10 +1359,122 @@ async function buildSearchIndexRemote(
   await Promise.all(Array.from({ length: Math.min(REMOTE_CONCURRENCY, ids.length) }, worker))
 }
 
+type ParsedSearchQuery = {
+  raw: string
+  active: boolean
+  hasFilters: boolean
+  text: string
+  dirs: string[]
+  titles: string[]
+  after: number[]
+  before: number[]
+  pinned: boolean
+}
+
+const RELATIVE_DATE_MS: Record<string, number> = {
+  m: 60_000,
+  h: 3_600_000,
+  d: 86_400_000,
+  w: 7 * 86_400_000,
+}
+
+function parseFilterDate(value: string, now: number): number | undefined {
+  const rel = value.match(/^(\d+)([mhdw])$/i)
+  if (rel) {
+    const amount = Number(rel[1])
+    if (!Number.isSafeInteger(amount) || amount > 999999999) return undefined
+    const unit = RELATIVE_DATE_MS[rel[2].toLowerCase()]
+    const cutoff = now - amount * unit
+    return Number.isFinite(cutoff) ? cutoff : undefined
+  }
+  const iso = value.match(/^(19[7-9]\d|[2-9]\d{3})-(\d{2})-(\d{2})$/)
+  if (!iso) return undefined
+  const year = Number(iso[1])
+  const month = Number(iso[2])
+  const day = Number(iso[3])
+  if (month < 1 || month > 12 || day < 1 || day > 31) return undefined
+  const ms = Date.UTC(year, month - 1, day)
+  const check = new Date(ms)
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) return undefined
+  return ms
+}
+
+// Search grammar, kept in lockstep with QUERY_JQ in bin/sesh-list.sh
+// (tests/tui.mjs runs both). Quotes are removed only when they wrap a filter
+// value or the entire free text; an unclosed quote makes the rest literal.
+// Invalid filters stay literal. Whitespace is ASCII-only so both engines agree.
+const QUERY_QUOTED = String.raw`"(?:[^"\\]|\\[\s\S])*"`
+const QUERY_WS = String.raw` \t\n\r\f\v`
+const QUERY_CLOSED = `(?:${QUERY_QUOTED}|[^"${QUERY_WS}])+`
+const QUERY_TOKENS = new RegExp(`${QUERY_CLOSED}(?=[${QUERY_WS}]|$)|[^${QUERY_WS}][\\s\\S]*`, "g")
+const QUERY_WHOLE_QUOTED = new RegExp(`^${QUERY_QUOTED}$`)
+const QUERY_WHOLE_CLOSED = new RegExp(`^${QUERY_CLOSED}$`)
+const QUERY_TRIMMED = new RegExp(`^[${QUERY_WS}]*([^${QUERY_WS}](?:[\\s\\S]*[^${QUERY_WS}])?)`)
+const QUERY_NONBLANK = new RegExp(`[^${QUERY_WS}]`)
+
+function unquoteToken(token: string): string {
+  return QUERY_WHOLE_QUOTED.test(token) ? token.slice(1, -1).replace(/\\(["\\])/g, "$1") : token
+}
+
+function parseSearchQuery(query: string, now = Date.now()): ParsedSearchQuery {
+  const dirs: string[] = []
+  const titles: string[] = []
+  const after: number[] = []
+  const before: number[] = []
+  const bare: string[] = []
+  let pinned = false
+  const trimmed = query.match(QUERY_TRIMMED)?.[1] ?? ""
+
+  const takeFilter = (token: string): boolean => {
+    const key = token.match(/^([A-Za-z]+):/)?.[1]
+    if (!key || !QUERY_WHOLE_CLOSED.test(token)) return false
+    const op = key.toLowerCase()
+    const value = unquoteToken(token.slice(key.length + 1)).toLowerCase()
+    if ((op === "dir" || op === "title") && QUERY_NONBLANK.test(value)) {
+      ;(op === "dir" ? dirs : titles).push(value)
+      return true
+    }
+    if (op === "is" && value === "pinned") {
+      pinned = true
+      return true
+    }
+    if (op === "after" || op === "before") {
+      const cutoff = parseFilterDate(value, now)
+      if (cutoff === undefined) return false
+      ;(op === "after" ? after : before).push(cutoff)
+      return true
+    }
+    return false
+  }
+
+  for (const token of trimmed.match(QUERY_TOKENS) ?? []) {
+    if (!takeFilter(token)) bare.push(token)
+  }
+  const hasFilters = dirs.length > 0 || titles.length > 0 || after.length > 0 || before.length > 0 || pinned
+  const text = (bare.length === 1 ? unquoteToken(bare[0]) : hasFilters ? bare.join(" ") : trimmed).toLowerCase()
+  return {
+    raw: query,
+    active: hasFilters || text.length > 0,
+    hasFilters,
+    text,
+    dirs,
+    titles,
+    after,
+    before,
+    pinned,
+  }
+}
+
+function titleHighlightQuery(title: string, parsed: ParsedSearchQuery): string {
+  const lower = title.toLowerCase()
+  if (parsed.text && lower.includes(parsed.text)) return parsed.text
+  return parsed.titles.find((term) => lower.includes(term)) ?? ""
+}
+
 // The index is title + directory + text parts. Start looking
 // after the metadata so a title match never masquerades as a transcript hit.
 function transcriptMatchExcerpt(indexed: string | undefined, entry: Entry, query: string): string | undefined {
-  const needle = query.trim().toLowerCase()
+  const needle = parseSearchQuery(query).text
   if (!indexed || !needle) return undefined
   const transcriptStart = `${entry.title} ${entry.dir}`.length + 1
   const at = indexed.toLowerCase().indexOf(needle, transcriptStart)
@@ -1377,15 +1489,26 @@ type PickerFilters = { query: string; scope?: string; waitingOnly: boolean; pinn
 
 function filterPickerEntries(
   entries: Entry[], filters: PickerFilters, index: Map<string, string>, waitingIds: Set<string>, pinnedSessions: string[],
+  now = Date.now(),
 ): Entry[] {
-  const q = filters.query.trim().toLowerCase()
+  const parsed = parseSearchQuery(filters.query, now)
   const pinned = new Set(pinnedSessions)
   return entries.filter((entry) => {
     if (filters.scope && entry.group !== filters.scope) return false
     if (filters.waitingOnly && !waitingIds.has(entry.id)) return false
-    if (filters.pinnedOnly && !pinned.has(entry.id)) return false
-    if (!q) return true
-    return (index.get(entry.id) ?? `${entry.title} ${entry.dir}`).toLowerCase().includes(q)
+    if ((filters.pinnedOnly || parsed.pinned) && !pinned.has(entry.id)) return false
+    if (parsed.dirs.length) {
+      const dir = entry.dir.toLowerCase()
+      if (!parsed.dirs.every((pattern) => dir.includes(pattern))) return false
+    }
+    if (parsed.titles.length) {
+      const title = entry.title.toLowerCase()
+      if (!parsed.titles.every((pattern) => title.includes(pattern))) return false
+    }
+    if (parsed.after.length && !parsed.after.every((cutoff) => entry.updated >= cutoff)) return false
+    if (parsed.before.length && !parsed.before.every((cutoff) => entry.updated < cutoff)) return false
+    if (!parsed.text) return true
+    return (index.get(entry.id) ?? `${entry.title} ${entry.dir}`).toLowerCase().includes(parsed.text)
   })
 }
 
@@ -2944,6 +3067,7 @@ const tui: TuiPlugin = async (api) => {
       return allEntries().find((entry) => entry.id === id)?.group ??
         allEntries().find((entry) => entry.dir === api.state.path.directory)?.group
     }
+    const parsedQuery = createMemo(() => parseSearchQuery(query()))
     const matchedGroups = createMemo(() => {
       const matched = filterPickerEntries(
         orderedEntries(),
@@ -2978,6 +3102,16 @@ const tui: TuiPlugin = async (api) => {
       if (scope()) bits.push(`scope ${scope()}`)
       if (waitingOnly()) bits.push(waitingCoverage() === "loading" ? "checking needs input" : waitingCoverage() === "unavailable" ? "needs-input unavailable" : "needs input")
       if (pinnedOnly()) bits.push("pinned sessions")
+      const parsed = parsedQuery()
+      if (parsed.hasFilters) {
+        const active: string[] = []
+        if (parsed.dirs.length) active.push(...parsed.dirs.map((value) => `dir:${value}`))
+        if (parsed.titles.length) active.push(...parsed.titles.map((value) => `title:${value}`))
+        if (parsed.pinned && !pinnedOnly()) active.push("is:pinned")
+        if (parsed.after.length) active.push("after")
+        if (parsed.before.length) active.push("before")
+        if (active.length) bits.push(active.join(" · "))
+      }
       // A fully indexed, untruncated list is silent: the line costs a row
       // only while indexing runs or when coverage falls short.
       if (progress.total > 0) {
@@ -3435,7 +3569,7 @@ const tui: TuiPlugin = async (api) => {
             <box paddingTop={chromeGap()}>
               <input
                 focused
-                placeholder="Search title, directory, transcript…"
+                placeholder="Search title, transcript · dir: title: is:pinned after: before:"
                 value={query()}
                 placeholderColor={api.theme.current.textMuted}
                 focusedBackgroundColor={api.theme.current.backgroundPanel}
@@ -3583,7 +3717,7 @@ const tui: TuiPlugin = async (api) => {
                       <Highlighted
                         fit
                         text={`${pins().sessions.includes(row.entry.id) ? "★ " : ""}${truncate(row.entry.title, pins().sessions.includes(row.entry.id) ? 59 : 61)}`}
-                        query={query()}
+                        query={titleHighlightQuery(row.entry.title, parsedQuery())}
                         bold={row.entry.id === selectableEntries()[cursor()]?.id}
                         color={
                           row.entry.id === selectableEntries()[cursor()]?.id
@@ -3610,8 +3744,8 @@ const tui: TuiPlugin = async (api) => {
                         {pendingDelete()?.id === row.entry.id
                           ? "press y to delete"
                           : `${ago(row.entry.updated)}${
-                              query().trim() &&
-                              !`${row.entry.title} ${row.entry.dir}`.toLowerCase().includes(query().trim().toLowerCase())
+                              parsedQuery().text &&
+                              !`${row.entry.title} ${row.entry.dir}`.toLowerCase().includes(parsedQuery().text)
                                 ? " · transcript match"
                                 : ""
                             }`}
@@ -3624,7 +3758,7 @@ const tui: TuiPlugin = async (api) => {
                             <Highlighted
                               fit
                               text={match()}
-                              query={query()}
+                              query={parsedQuery().text}
                               color={row.entry.id === selectableEntries()[cursor()]?.id ? api.theme.current.text : api.theme.current.textMuted}
                               matchColor={api.theme.current.warning}
                             />
@@ -3642,9 +3776,9 @@ const tui: TuiPlugin = async (api) => {
                         ? "Checking which sessions need input…"
                       : waitingOnly() && waitingCoverage() === "unavailable"
                         ? "Needs-input data unavailable · turn off the filter"
-                      : pinnedOnly() && pins().sessions.length === 0
+                      : (pinnedOnly() || parsedQuery().pinned) && pins().sessions.length === 0
                         ? "No pinned sessions yet · option+s pins a session"
-                      : !indexProgress().complete && query().trim()
+                      : !indexProgress().complete && parsedQuery().text
                         ? "No matches yet · still searching transcripts…"
                       : scope()
                         ? `No matches in ${scope()} · ctrl+g for all projects`

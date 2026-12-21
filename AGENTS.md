@@ -97,13 +97,20 @@ the schema below. Keystrokes never touch the database:
   uncached so the next refresh retries, otherwise `status = fresh`. Scope
   (`--cwd`/toggle) and `--limit` apply at assembly, so metadata always covers
   the whole DB and pruning is always safe.
-- render reads the snapshot without accessing SQLite. For nonempty queries,
-  optional `rg` prefilters JSONL using the JSON-escaped lowercase query. Keep
-  the selected session in the candidates even if filtered out so the vanished
-  selection check stays accurate. `jq` filters on `searchText`
-  (title + `fulltextLower`, both lowercased at extraction), groups by `cwd`,
-  sorts groups/items by pins and recency, with current-project and title-match
-  priority while searching, and renders the TSV. Notice rows (headers, a
+- render reads the snapshot without accessing SQLite. It parses
+  `dir:`, `title:`, `is:pinned`, `after:`, and `before:` filters. The
+  grammar is implemented twice, in `QUERY_JQ` and the TUI's `parseSearchQuery`;
+  change both together (`tests/tui.mjs` runs both over shared queries). Quotes
+  are removed only around a filter value or the entire free text (`\"`/`\\` escapes
+  inside), an unclosed quote makes the rest literal, multiple filters are ANDed,
+  and invalid/unknown operators stay in the free-text phrase. For nonempty free text, optional `rg` prefilters JSONL
+  using the parsed phrase lowercased and JSON-escaped; filter-only queries
+  bypass `rg` and narrow in `jq`. Keep the selected session in candidates even
+  if filtered out so the vanished-selection check stays accurate. `jq` applies
+  all filters and matches free text on `searchText` (title + `fulltextLower`,
+  both lowercased at extraction), groups by `cwd`, sorts groups/items by pins
+  and recency, with current-project and title-match priority while searching,
+  and renders the TSV. Notice rows (headers, a
   vanished selection, an empty store, a query matching nothing) carry an empty
   `sessionId` and a unique `trackingId`. `--header` prints the one-line
   scope/count/status that the picker uses as fzf's header, and a non-actionable

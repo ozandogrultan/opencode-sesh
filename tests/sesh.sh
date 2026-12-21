@@ -106,6 +106,79 @@ SNAPSHOT_FIXTURE="$state/snapshot.jsonl" PATH="$fixture/broken-rg:$PATH" \
   "$list" --state-dir "$state" --query widget > "$fixture/retry.tsv"
 cmp "$fixture/search.tsv" "$fixture/retry.tsv"
 
+# Structured search: shared filter syntax composes with plain phrase search.
+op_db="$fixture/op.db"; op_state="$fixture/op-state"; op_cache="$fixture/op-cache"
+sqlite3 "$op_db" < "$PACKAGE_DIR/tests/fixture-v2.sql"
+sqlite3 "$op_db" <<'SQL'
+INSERT INTO session_v2 (id, directory, title, time_created, time_updated, time_archived, parent_id) VALUES
+  ('ses_opa', '/work/Alpha Project', 'Widget Notes', 1700006400000, 1700006400000, NULL, ''),
+  ('ses_opb', '/work/beta', 'Deploy Notes', 1699920000000, 1699920000000, NULL, ''),
+  ('ses_opc', '/work/Alpha Project/sub', 'Other', 1699833600000, 1699833600000, NULL, '');
+INSERT INTO session_message VALUES
+  ('msg_opa', 'ses_opa', 'user', 1, 1700006400000, 1700006400000, '{"text":"deploy guide for widget"}'),
+  ('msg_opb', 'ses_opb', 'user', 1, 1699920000000, 1699920000000, '{"text":"beta transcript only is:waiting after:2023-02-31 console.log(\"x\")"}'),
+  ('msg_opc', 'ses_opc', 'user', 1, 1699833600000, 1699833600000, '{"text":"widget body"}');
+SQL
+SESH_DB="$op_db" SESH_CACHE_DIR="$op_cache" "$list" --refresh --state-dir "$op_state" >/dev/null
+# A failed render must never look like an empty result.
+op_ids() {
+  "$list" --state-dir "$op_state" --query "$1" | awk -F'\t' '$6 == "notice:render-error" { print "RENDER-ERROR" } $2 ~ /^ses_/ { print $2 }' | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//'
+}
+[ "$(op_ids 'widget')" = 'ses_opa ses_opc' ]
+[ "$(op_ids 'deploy guide')" = 'ses_opa' ]
+[ -z "$(op_ids 'widget guide')" ] || { echo 'plain query stopped being a phrase' >&2; exit 1; }
+[ "$(op_ids 'DIR:"alpha project"')" = 'ses_opa ses_opc' ]
+[ "$(op_ids 'dir:beta')" = 'ses_opb' ]
+[ "$(op_ids 'title:widget')" = 'ses_opa' ]
+[ "$(op_ids 'title:deploy')" = 'ses_opb' ]
+[ "$(op_ids 'dir:"alpha project" title:"widget notes"')" = 'ses_opa' ]
+[ "$(op_ids 'dir:project')" = 'ses_opa ses_opc' ]
+[ "$(op_ids 'title:deploy dir:beta notes')" = 'ses_opb' ]
+[ "$(op_ids 'after:2023-11-14')" = 'ses_opa ses_opb' ]
+[ "$(op_ids 'before:2023-11-14')" = 'ses_opc' ]
+[ "$(op_ids 'after:2023-11-15')" = 'ses_opa' ]
+[ "$(op_ids 'before:2023-11-15')" = 'ses_opb ses_opc' ]
+[ "$(op_ids 'after:2023-11-13 before:2023-11-15')" = 'ses_opb ses_opc' ]
+[ -z "$(op_ids 'after:2w')" ]
+[ "$(op_ids 'before:1m')" = 'ses_opa ses_opb ses_opc' ]
+# Invalid filters are literal text and leave the valid ones in force.
+[ "$(op_ids 'is:waiting')" = 'ses_opb' ]
+[ "$(op_ids 'after:2023-02-31')" = 'ses_opb' ]
+[ "$(op_ids 'dir:beta after:2023-02-31')" = 'ses_opb' ]
+[ -z "$(op_ids 'dir:project after:2023-02-31')" ]
+[ "$(op_ids 'console.log("x")')" = 'ses_opb' ]
+# Every state while typing a date renders, with and without a working rg.
+for op_query in 'dir:beta after:2023-11-14' 'after:7d dir:beta' 'title:"deploy notes" beta' 'console.log("x")'; do
+  for ((op_len = 1; op_len <= ${#op_query}; op_len++)); do
+    "$list" --state-dir "$op_state" --query "${op_query:0:op_len}" > "$fixture/op-typed.tsv"
+    SNAPSHOT_FIXTURE="$op_state/snapshot.jsonl" PATH="$fixture/broken-rg:$PATH" \
+      "$list" --state-dir "$op_state" --query "${op_query:0:op_len}" > "$fixture/op-typed-norg.tsv"
+    if grep -Fq 'notice:render-error' "$fixture/op-typed.tsv"; then echo "render failed while typing: ${op_query:0:op_len}" >&2; exit 1; fi
+    cmp "$fixture/op-typed.tsv" "$fixture/op-typed-norg.tsv"
+  done
+done
+"$list" --state-dir "$op_state" --query 'title:"deploy notes"' > "$fixture/op-quoted.tsv"
+# Title matching is case-insensitive, and the quoted value keeps its space.
+grep -Fq 'ses_opb' "$fixture/op-quoted.tsv"
+grep -Fq 'ses_opa' "$fixture/op-quoted.tsv" && { echo 'title filter matched another row' >&2; exit 1; }
+# Session pins count; directory pins do not turn every session into is:pinned.
+"$pins" toggle-session ses_opb >/dev/null
+"$pins" toggle-directory '/work/Alpha Project' >/dev/null
+[ "$(op_ids 'is:pinned')" = 'ses_opb' ]
+"$pins" toggle-session ses_opb >/dev/null
+"$pins" toggle-directory '/work/Alpha Project' >/dev/null
+[ -z "$(op_ids 'is:pinned')" ]
+# Selected rows outside the match are not vanished; genuinely missing ids still notice.
+"$list" --state-dir "$op_state" --query 'dir:beta' --selected-id ses_opa > "$fixture/op-sel.tsv"
+grep -Fq 'ses_opb' "$fixture/op-sel.tsv"
+grep -Fq 'no longer available' "$fixture/op-sel.tsv" && { echo 'filtered selection reported vanished' >&2; exit 1; }
+"$list" --state-dir "$op_state" --query 'dir:beta' --selected-id ses_missing > "$fixture/op-missing.tsv"
+grep -Fq 'ses_opb' "$fixture/op-missing.tsv"
+grep -Fq 'Selected session is no longer available' "$fixture/op-missing.tsv"
+"$list" --state-dir "$op_state" --query 'dir:nope' --selected-id ses_opa > "$fixture/op-none.tsv"
+grep -Fq 'No sessions match' "$fixture/op-none.tsv"
+grep -Fq 'no longer available' "$fixture/op-none.tsv" && { echo 'filter-only miss reported selection vanished' >&2; exit 1; }
+
 # Pins survive refreshes, prioritize directories and sessions independently,
 # and never change the six-field TSV or the search/scope contract.
 "$pins" toggle-session ses_alpha > /dev/null

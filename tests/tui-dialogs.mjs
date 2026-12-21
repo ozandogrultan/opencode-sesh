@@ -936,4 +936,54 @@ for (const view of ["home", "sidebar", "picker"]) {
   })
 }
 
+await check("picker structured filters hide non-matching rows and suppress transcript excerpts", async () => {
+  const filteredSessions = [
+    session(0, "Alpha auth fix", "/work/api"),
+    session(1, "Beta docs", "/work/docs"),
+  ]
+  const harness = await createHarness({
+    width: 100,
+    height: 30,
+    sessions: filteredSessions,
+    transcript: "alpha appears inside every transcript",
+    source,
+  })
+  try {
+    await harness.show(await harness.command("sesh"), 98)
+    await harness.setup.mockInput.typeText("title:alpha")
+    await settle(150)
+    await harness.setup.flush()
+    let frame = harness.setup.captureCharFrame()
+    assert.ok(frame.includes("Sessions (1)"), frame)
+    assert.ok(frame.includes("Alpha auth fix"), frame)
+    assert.ok(!frame.includes("Beta docs"), frame)
+    assert.ok(!frame.includes("↳"), "title filter must not show transcript excerpt\n" + frame)
+    assert.ok(!frame.includes("transcript match"), "title filter must not label row as transcript match\n" + frame)
+    assert.ok(frame.includes("title:alpha"), "active filter shown in status line\n" + frame)
+
+    harness.press("escape")
+    await harness.setup.flush()
+    const dirHarness = await createHarness({
+      width: 100,
+      height: 30,
+      sessions: filteredSessions,
+      transcript: "docs appears inside every transcript",
+      source,
+    })
+    try {
+      await dirHarness.show(await dirHarness.command("sesh"), 98)
+      await dirHarness.setup.mockInput.typeText("dir:docs")
+      await settle(150)
+      await dirHarness.setup.flush()
+      frame = dirHarness.setup.captureCharFrame()
+      assert.ok(frame.includes("Sessions (1)"), frame)
+      assert.ok(frame.includes("Beta docs"), frame)
+      assert.ok(!frame.includes("Alpha auth fix"), frame)
+      assert.ok(!frame.includes("↳"), "dir filter must not show transcript excerpt\n" + frame)
+      assert.ok(!frame.includes("transcript match"), "dir filter must not label row as transcript match\n" + frame)
+      assert.ok(frame.includes("dir:docs"), "active dir filter shown in status line\n" + frame)
+    } finally { dirHarness.close() }
+  } finally { harness.close() }
+})
+
 process.exit(failures.length ? 1 : 0)
