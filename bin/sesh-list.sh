@@ -398,22 +398,22 @@ refresh() {
          sessionId: $s.id, transcriptPath: "", source: "opencode",
          cwd: ($s.directory // ""),
          title: ($title | gsub("[\r\n]+"; " ") | if length > 70 then .[0:67] + "..." else . end),
-         updatedEpoch: ((($s.time_updated // 0) / 1000 | floor) | if . > 0 then . else ((($s.time_created // 0) / 1000) | floor) end),
-         fulltextLower: (($title + " " + $text) | ascii_downcase)}
-      | "\(.sessionId)\t\(. | tojson)"' > "$records" || extract_failed=1
+         updatedEpoch: ((($s.time_updated // 0) / 1000 | floor) | if . > 0 then . else ((($s.time_created // 0) / 1000) | floor) end)}
+      | [.sessionId, tojson, (($title + " " + $text) | tojson)] | join("\t")' > "$records" || extract_failed=1
   fi
 
   if [ "$extract_failed" = 0 ] && [ -s "$records" ]; then
-    # Stage beside the destination so each rename is atomic. JSON escapes tabs
-    # and newlines, so only the id separator is a literal tab.
+    # JSON escapes tabs and newlines. Fold only the encoded search string:
+    # C-locale tolower matches jq ascii_downcase and preserves JSON escapes.
     refresh_batch=$(mktemp -d "$EXTRACTIONS/.batch.$$.XXXXXX")
     if ! (CDPATH='' cd "$refresh_batch" && LC_ALL=C awk -F '\t' '
-      NF != 2 || $1 !~ /^ses_[A-Za-z0-9]+$/ { exit 1 }
+      NF != 3 || $1 !~ /^ses_[A-Za-z0-9]+$/ { exit 1 }
       {
         file = $1 ".json"
-        print $2 > file
+        record = substr($2, 1, length($2) - 1) ",\"fulltextLower\":" tolower($3) "}"
+        print record > file
         if (close(file) != 0) exit 1
-        print $2
+        print record
       }
     ') < "$records" >> "$historical" ||
       ! find "$refresh_batch" -type f -name '*.json' -exec sh -c 'dest=$1; shift; exec mv "$@" "$dest"' sh "$EXTRACTIONS/" {} +; then

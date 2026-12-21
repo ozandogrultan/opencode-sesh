@@ -56,7 +56,7 @@ add_part 'ses_beta' 'msg_b1' 'user' 'text' 'hello world from beta' 1700000300000
 add_session 'ses_old' "$one" 'Old archived' 1600000000000 1600000100000 1600000200000
 add_part 'ses_old' 'msg_o1' 'user' 'text' 'ancient history' 1600000100000
 add_session 'ses_notitle' "$two" '' 1700000400000 1700000500000
-add_part 'ses_notitle' 'msg_n1' 'user' 'text' 'untitled session body words' 1700000500000
+add_part 'ses_notitle' 'msg_n1' 'user' 'text' 'Untitled Session BODY words' 1700000500000
 
 list="$PACKAGE_DIR/bin/sesh-list.sh"
 preview="$PACKAGE_DIR/bin/sesh-preview.sh"
@@ -71,7 +71,7 @@ state="$fixture/state"
   | ($ids | length == 3)
   and ($ids[0] == "ses_notitle") and ($ids[1] == "ses_beta") and ($ids[2] == "ses_alpha")
   and ($ids | index("ses_old") | not)
-  and ([.[] | select(.sessionId == "ses_notitle") | .title] | .[0] | startswith("untitled session body"))
+  and any(.[]; .sessionId == "ses_notitle" and .title == "Untitled Session BODY words" and (.searchText | contains("untitled session body words")))
 ' "$state/snapshot.jsonl" >/dev/null
 grep -Fq 'hdr:'"$one" "$fixture/all.tsv"
 grep -Fq 'hdr:'"$two" "$fixture/all.tsv"
@@ -834,7 +834,7 @@ bt_after=$(cd "$bt_ext" && ls -li ses_batch*.json | cksum)
 
 # 31d. Concurrency, interruption, escaping, ln fallback and orphan cleanup.
 bt_total=$((bt_n + 1))
-rt_json=$("$SESH_JQ" -cn '{type:"text",text:"a\tb\nc\\d ünï 日本語 🙂 e\"q"}')
+rt_json=$("$SESH_JQ" -cn '{type:"text",text:"A\tB\nC\\D ÜNÏ 日本語 🙂 E\"Q \\U0041 \u001b[0m"}')
 sqlite3 "$bt_db" "INSERT INTO session_v2 (id, directory, title, time_created, time_updated, time_archived) VALUES ('ses_batchrt', '$one', 'Round trip', 1700000999000, 1700000999000, NULL);
   INSERT INTO fixture_message (id, session_id, time_created, time_updated, data) VALUES ('msg_batchrt', 'ses_batchrt', 1700000999000, 1700000999000, '{\"role\":\"user\"}');
   INSERT INTO fixture_part (id, message_id, session_id, time_created, time_updated, data) VALUES ('p-batchrt', 'msg_batchrt', 'ses_batchrt', 1700000999000, 1700000999000, '$rt_json');"
@@ -861,7 +861,10 @@ cmp "$bt/s-a/snapshot.jsonl" "$bt/s-b/snapshot.jsonl"
 
 # Tabs, newlines, backslashes, quotes and unicode survive the awk staging.
 [ "$(wc -l < "$bt_ext/ses_batchrt.json" | tr -d ' ')" = 1 ]
-"$SESH_JQ" -e '.fulltextLower == "round trip a\tb\nc\\d ünï 日本語 🙂 e\"q" and .title == "Round trip" and .sessionId == "ses_batchrt"' "$bt_ext/ses_batchrt.json" >/dev/null
+"$SESH_JQ" -e --argjson part "$rt_json" '
+  .fulltextLower == (("Round trip " + $part.text) | ascii_downcase)
+  and .title == "Round trip" and .sessionId == "ses_batchrt"
+' "$bt_ext/ses_batchrt.json" >/dev/null
 
 # TERM while the publish rename is in flight: nothing is published, staging and
 # the lock are cleaned up, the last snapshot survives, and a retry succeeds.
