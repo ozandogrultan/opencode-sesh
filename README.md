@@ -180,6 +180,7 @@ Both pickers accept the same filters alongside normal search text:
 | Filter | Matches |
 | --- | --- |
 | `dir:opencode` or `dir:"My Project"` | Sessions whose directory contains the value |
+| `dir:~` or `dir:~/work` | Sessions in your home directory, or whose path starts with `~/work` |
 | `title:migration` or `title:"auth flow"` | Sessions whose title contains the value |
 | `is:pinned` | Sessions pinned individually (directory pins still affect ordering) |
 | `after:7d` | Sessions updated within the last 7 days |

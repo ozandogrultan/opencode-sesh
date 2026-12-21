@@ -49,7 +49,7 @@ function loadDataLayer(readExtraction = async () => { throw new Error("no local 
     "setTimeout",
     "setInterval", "clearInterval", "POLL_MS", "existsSync", "spawnSync", "spawn", "stringWidth",
     `${js}
-    return { fetchEntries, buildSearchIndex, buildSearchIndexRemote, createSessionPoll, resolveDbPath, openInCmuxWorkspace, inCmux, errorReason, withReason, fitDir, contextMenuWindow, SESSION_PAGE_LIMIT, SESSION_MAX, REMOTE_CONCURRENCY, TRANSCRIPT_BATCH, newestFirst, sidebarMarker, parseSearchQuery, titleHighlightQuery, transcriptMatchExcerpt, filterPickerEntries, queryWaitingDetails, createDbClient, DB_WORKER_SOURCE, costRowsQuery, contextMenuItems, contextMenuBox, createContextMenu, TRANSCRIPT_BATCH_BYTES, transcriptCache, clearTranscriptCache, homeDirLabels, queryRunningIds, createRunningState }`,
+    return { fetchEntries, buildSearchIndex, buildSearchIndexRemote, createSessionPoll, resolveDbPath, openInCmuxWorkspace, inCmux, errorReason, withReason, fitDir, contextMenuWindow, SESSION_PAGE_LIMIT, SESSION_MAX, REMOTE_CONCURRENCY, TRANSCRIPT_BATCH, newestFirst, sidebarMarker, parseSearchQuery, titleHighlightQuery, dirMatches, cutoffLabel, transcriptMatchExcerpt, filterPickerEntries, queryWaitingDetails, createDbClient, DB_WORKER_SOURCE, costRowsQuery, contextMenuItems, contextMenuBox, createContextMenu, TRANSCRIPT_BATCH_BYTES, transcriptCache, clearTranscriptCache, homeDirLabels, queryRunningIds, createRunningState }`,
   )
   return factory(
     readExtraction,
@@ -361,13 +361,17 @@ function loadPickerWindow() {
   const end = source.indexOf("// Forks `entry` and opens the fork", start)
   assert.ok(start >= 0 && end > start, "could not locate picker viewport logic")
   const truncate = (text, width) => (text.length <= width ? text : text.slice(0, width - 1) + "…")
-  return new Function("truncate", `${stripTypeScriptTypes(source.slice(start, end))}; return { pickerWindow, pickerLastStart, pickerHintLines }`)(truncate)
+  return new Function("truncate", `${stripTypeScriptTypes(source.slice(start, end))}; return { pickerWindow, pickerLastStart, pickerHintLines, pickerPlaceholder }`)(truncate)
 }
 
 // A wheel step moves a stable window through a directory tree; sticky headings,
 // group spacing and excerpts must fit the line budget without dropping rows.
 {
-  const { pickerWindow, pickerLastStart, pickerHintLines } = loadPickerWindow()
+  const { pickerWindow, pickerLastStart, pickerHintLines, pickerPlaceholder } = loadPickerWindow()
+  for (let width = 10; width <= 110; width++) assert.ok(pickerPlaceholder(width).length <= width, `placeholder fits ${width}`)
+  assert.ok(pickerPlaceholder(108).includes("is:pinned"))
+  assert.ok(pickerPlaceholder(50).endsWith("before:"), "60-column terminals still list every filter")
+  assert.equal(pickerPlaceholder(34), "Search title, transcript")
   // Short terminals: one hint line, and a heading costs one line, not two.
   assert.equal(pickerHintLines(34, 14).length, 1)
   assert.equal(pickerHintLines(72, 24).length, 1)
@@ -1868,6 +1872,28 @@ function makeApi(sessions, { latency = 0 } = {}) {
   const generated = Array.from({ length: 3000 }, () => Array.from({ length: 1 + random(9) }, () => parts[random(parts.length)]).join(""))
   const parsed = viaJq(generated)
   generated.forEach((query, i) => assert.deepEqual(parsed[i], viaTui(query), `parity: ${JSON.stringify(query)}`))
+
+  // Home paths match the same directories in both pickers.
+  const dirCases = [
+    ["/Users/Me", "~", "/Users/Me", true], ["/Users/Me/work", "~", "/Users/Me", true], ["/Users/Me2/work", "~", "/Users/Me", false],
+    ["/Users/Me/Work/app", "~/work", "/Users/Me", true], ["/Users/Me/wo", "~/work", "/Users/Me", false],
+    ["/srv/Users/Me/work", "~/work", "/Users/Me", false], ["/Users/Me/work", "~/", "/Users/Me/", true],
+    ["/Users/Me/work", "~work", "/Users/Me", false], ["/srv/old~/work", "~/work", "/Users/Me", true],
+    ["/srv/work", "~", "", false], ["/srv/work", "~/work", "/", false], ["/Users/Me/work", "me/work", "/Users/Me", true],
+  ]
+  const dirRun = spawnSync(process.env.SESH_JQ || "jq", ["-c", `${jqSource}\nmap(. as [$dir, $pattern, $home] | $dir | dir_matches($pattern; $home))`],
+    { input: JSON.stringify(dirCases), encoding: "utf8" })
+  assert.equal(dirRun.status, 0, dirRun.stderr)
+  assert.deepEqual(JSON.parse(dirRun.stdout), dirCases.map((c) => c[3]), "jq home paths")
+  for (const [dir, pattern, home, want] of dirCases) assert.equal(data.dirMatches(dir, pattern, home), want, `TUI ${pattern} in ${dir}`)
+
+  const homeData = loadDataLayer(undefined, { env: { HOME: "/Users/Me" } })
+  const homeEntries = ["/Users/Me/work/app", "/srv/work"].map((dir, n) => ({ id: `ses_h${n}`, title: "T", dir, group: dir, updated: now }))
+  assert.deepEqual(homeData.filterPickerEntries(homeEntries, { query: "dir:~/work", waitingOnly: false, pinnedOnly: false }, new Map(), new Set(), [], now).map((e) => e.id), ["ses_h0"])
+
+  assert.equal(data.cutoffLabel(viaTui("after:2026-12-01").after[0]), "2026-12-01")
+  assert.equal(data.cutoffLabel(viaTui("after:7d").after[0]), "2026-12-14 12:00 UTC")
+  assert.equal(data.cutoffLabel(viaTui("after:999999999w").after[0]), "1970-01-01", "out-of-range dates never throw")
 
   // Code snippets with quotes still find their transcript.
   const entry = { id: "ses_code", title: "Code", dir: "/w", group: "w", updated: now }

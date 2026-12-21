@@ -129,6 +129,11 @@ op_ids() {
 [ -z "$(op_ids 'widget guide')" ] || { echo 'plain query stopped being a phrase' >&2; exit 1; }
 [ "$(op_ids 'DIR:"alpha project"')" = 'ses_opa ses_opc' ]
 [ "$(op_ids 'dir:beta')" = 'ses_opb' ]
+[ "$(HOME=/work op_ids 'dir:~/beta')" = 'ses_opb' ]
+[ "$(HOME=/work op_ids 'dir:"~/alpha project/"')" = 'ses_opc' ]
+[ -z "$(HOME=/work op_ids 'dir:~/project')" ]
+"$PACKAGE_DIR/bin/sesh-shortcuts.sh" > "$fixture/shortcuts.txt"
+for op_filter in dir: title: is:pinned after: before:; do grep -Fq "  $op_filter" "$fixture/shortcuts.txt"; done
 [ "$(op_ids 'title:widget')" = 'ses_opa' ]
 [ "$(op_ids 'title:deploy')" = 'ses_opb' ]
 [ "$(op_ids 'dir:"alpha project" title:"widget notes"')" = 'ses_opa' ]

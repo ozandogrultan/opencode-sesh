@@ -113,11 +113,21 @@ def parse_query($now_ms):
       else $raw end) | ascii_downcase);
 def query_active:
   .free != "" or has_filters;
-def matches_parsed($f; $pins):
+# "~" and "~/..." also match from the start of the home directory.
+def dir_matches($pattern; $home):
+  ascii_downcase as $dir
+  | if ($dir | contains($pattern)) then true
+    elif ($pattern | startswith("~") | not) then false
+    else ($home | ascii_downcase | sub("/+\\z"; "")) as $h
+    | ($h != "" and (($pattern == "~" and $dir == $h)
+      or (($pattern == "~" or ($pattern | startswith("~/")))
+        and ($dir | startswith($h + (if $pattern == "~" then "/" else $pattern[1:] end))))))
+    end;
+def matches_parsed($f; $pins; $home):
   . as $s
   | (($s.updatedEpoch // 0) * 1000) as $updated
   | ($f.free == "" or (($s.searchText // "") | contains($f.free)))
-    and (reduce $f.dirs[] as $d (true; . and (($s.cwd // "") | ascii_downcase | contains($d))))
+    and (reduce $f.dirs[] as $d (true; . and (($s.cwd // "") | dir_matches($d; $home))))
     and (reduce $f.titles[] as $t (true; . and (($s.title // "") | ascii_downcase | contains($t))))
     and (($f.pinned | not) or (($pins.sessions | index($s.sessionId)) != null))
     and (reduce $f.afters[] as $c (true; . and $updated >= $c))
@@ -276,7 +286,7 @@ render_rows() {
       # An empty result set must say so: with the info line hidden and an empty
       # preview, a filtered-to-nothing list is otherwise an indistinguishable
       # blank screen.
-      ([.[] | select(matches_parsed($f; $pins))] as $matched
+      ([.[] | select(matches_parsed($f; $pins; $home))] as $matched
       | (if ($matched | length) == 0
          then notice_row(if ($active | not) then "No sessions in this store" else "No sessions match \"" + $query + "\"" end; "notice:no-match")
          else empty end),

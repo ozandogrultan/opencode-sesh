@@ -14,6 +14,17 @@ sesh shortcuts
   Ctrl-X            Delete the selected session (asks to confirm)
   Escape            Exit the picker
 
+Search filters (Shift-Up/Down scrolls this help):
+
+  dir:NAME          Directory contains NAME (or ~/PATH)
+  title:TEXT        Title contains TEXT
+  is:pinned         Pinned sessions only
+  after:DATE        Updated since DATE
+  before:DATE       Updated before DATE
+
+  DATE is an age (30m 12h 7d 2w) or a UTC day (2026-12-01).
+  Quote values with spaces: title:"auth flow"
+
 Flags: --cwd (current directory only), --limit N (default: all),
        --archived (include archived and child sessions),
        --print (print selected id<TAB>cwd instead of resuming),

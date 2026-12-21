@@ -447,9 +447,9 @@ type ContextMenuHost = {
 }
 
 const CONTEXT_MENU_LAYER_PRIORITY = 30
-// Verified against OpenCode v2.5.1: the dialog layer is zIndex={3000}
-// (packages/tui/src/ui/dialog.tsx#L66,
-// https://github.com/anomalyco/opencode/blob/v2.5.1/packages/tui/src/ui/dialog.tsx#L66)
+// Verified against OpenCode v2.6.6: the dialog layer is zIndex={3000}
+// (packages/tui/src/ui/dialog.tsx#L98,
+// https://github.com/anomalyco/opencode/blob/v2.6.6/packages/tui/src/ui/dialog.tsx#L98)
 // and OpenCode's own context menus use 2500/2600. The menu must clear the
 // dialog (the picker's menu opens over it); toasts set no zIndex. Re-check on
 // every OpenCode bump, together with DialogHost in tests/dialog-harness.mjs.
@@ -1493,6 +1493,22 @@ function parseSearchQuery(query: string, now = Date.now()): ParsedSearchQuery {
   }
 }
 
+// "~" and "~/..." also match from the start of the home directory.
+function dirMatches(dir: string, pattern: string, home: string): boolean {
+  const lower = dir.toLowerCase()
+  if (lower.includes(pattern)) return true
+  const root = home.toLowerCase().replace(/\/+$/, "")
+  if (!root) return false
+  if (pattern === "~") return lower === root || lower.startsWith(root + "/")
+  return pattern.startsWith("~/") && lower.startsWith(root + pattern.slice(1))
+}
+
+// UTC, like the filters. Clamped: huge relative dates fall outside Date's range.
+function cutoffLabel(cutoff: number): string {
+  const iso = new Date(Math.max(cutoff, 0)).toISOString()
+  return iso.endsWith("T00:00:00.000Z") ? iso.slice(0, 10) : `${iso.slice(0, 10)} ${iso.slice(11, 16)} UTC`
+}
+
 function titleHighlightQuery(title: string, parsed: ParsedSearchQuery): string {
   const lower = title.toLowerCase()
   if (parsed.text && lower.includes(parsed.text)) return parsed.text
@@ -1521,14 +1537,12 @@ function filterPickerEntries(
 ): Entry[] {
   const parsed = parseSearchQuery(filters.query, now)
   const pinned = new Set(pinnedSessions)
+  const home = process.env.HOME ?? ""
   return entries.filter((entry) => {
     if (filters.scope && entry.group !== filters.scope) return false
     if (filters.waitingOnly && !waitingIds.has(entry.id)) return false
     if ((filters.pinnedOnly || parsed.pinned) && !pinned.has(entry.id)) return false
-    if (parsed.dirs.length) {
-      const dir = entry.dir.toLowerCase()
-      if (!parsed.dirs.every((pattern) => dir.includes(pattern))) return false
-    }
+    if (!parsed.dirs.every((pattern) => dirMatches(entry.dir, pattern, home))) return false
     if (parsed.titles.length) {
       const title = entry.title.toLowerCase()
       if (!parsed.titles.every((pattern) => title.includes(pattern))) return false
@@ -1779,6 +1793,16 @@ const PICKER_HINT_ONE_LINE = [
   "↑↓ move · enter open · esc close",
 ]
 const PICKER_TALL = 28
+
+const PICKER_PLACEHOLDERS = [
+  "Search title, transcript · dir: title: is:pinned after: before:",
+  "Search title · dir: title: is: after: before:",
+  "Search title, transcript",
+]
+
+function pickerPlaceholder(width: number): string {
+  return PICKER_PLACEHOLDERS.find((text) => text.length <= width) ?? truncate(PICKER_PLACEHOLDERS.at(-1)!, width)
+}
 
 // The footer hint as non-wrapping lines: the two-line form when it fits, else
 // the segments packed into at most three lines, else a two-line compact form.
@@ -3130,16 +3154,6 @@ const tui: TuiPlugin = async (api) => {
       if (scope()) bits.push(`scope ${scope()}`)
       if (waitingOnly()) bits.push(waitingCoverage() === "loading" ? "checking needs input" : waitingCoverage() === "unavailable" ? "needs-input unavailable" : "needs input")
       if (pinnedOnly()) bits.push("pinned sessions")
-      const parsed = parsedQuery()
-      if (parsed.hasFilters) {
-        const active: string[] = []
-        if (parsed.dirs.length) active.push(...parsed.dirs.map((value) => `dir:${value}`))
-        if (parsed.titles.length) active.push(...parsed.titles.map((value) => `title:${value}`))
-        if (parsed.pinned && !pinnedOnly()) active.push("is:pinned")
-        if (parsed.after.length) active.push("after")
-        if (parsed.before.length) active.push("before")
-        if (active.length) bits.push(active.join(" · "))
-      }
       // A fully indexed, untruncated list is silent: the line costs a row
       // only while indexing runs or when coverage falls short.
       if (progress.total > 0) {
@@ -3148,6 +3162,17 @@ const tui: TuiPlugin = async (api) => {
         else if (entriesResult.truncated) bits.push(`${progress.total} transcripts indexed`)
       }
       if (entriesResult.truncated) bits.push(`showing newest ${allEntries().length}`)
+      // Last, so truncation cuts what the search box already shows.
+      const parsed = parsedQuery()
+      if (parsed.hasFilters) {
+        const active: string[] = []
+        if (parsed.dirs.length) active.push(...parsed.dirs.map((value) => `dir:${value}`))
+        if (parsed.titles.length) active.push(...parsed.titles.map((value) => `title:${value}`))
+        if (parsed.pinned && !pinnedOnly()) active.push("is:pinned")
+        active.push(...parsed.after.map((cutoff) => `after:${cutoffLabel(cutoff)}`))
+        active.push(...parsed.before.map((cutoff) => `before:${cutoffLabel(cutoff)}`))
+        if (active.length) bits.push(active.join(" · "))
+      }
       return bits.join(" · ")
     })
 
@@ -3597,7 +3622,7 @@ const tui: TuiPlugin = async (api) => {
             <box paddingTop={chromeGap()}>
               <input
                 focused
-                placeholder="Search title, transcript · dir: title: is:pinned after: before:"
+                placeholder={pickerPlaceholder(dialogWidth() - 8)}
                 value={query()}
                 placeholderColor={api.theme.current.textMuted}
                 focusedBackgroundColor={api.theme.current.backgroundPanel}

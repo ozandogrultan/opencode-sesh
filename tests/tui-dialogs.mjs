@@ -31,6 +31,7 @@ for (const [width, height] of [[44, 14], [80, 14], [80, 24], [80, 20], [60, 24],
       for (const text of ["Sessions (12)", "esc", "Search title", "Project: all", "nput", "Pin", "▾ /work/project", "Session number 0", "esc close"]) {
         assert.ok(frame.includes(text), `missing ${JSON.stringify(text)}\n${frame}`)
       }
+      assert.equal(/Search title.* before:/.test(frame), width >= 60, "placeholder fits the width\n" + frame)
       const lines = frame.split("\n")
       assert.ok(lines.findIndex((line) => line.includes("Sessions (12)")) >= 0 && lines[0].trim() !== "esc close", frame)
       if (width >= 60) {
@@ -165,6 +166,11 @@ await check("picker keeps indexing progress visible, then gives its row back", a
     const dialog = await harness.command("sesh")
     const busy = await harness.show(dialog, 78)
     assert.match(busy, /indexing transcripts \d+\/12/, busy)
+    await harness.setup.mockInput.typeText("after:2020-01-02")
+    await harness.setup.flush()
+    const filtered = harness.setup.captureCharFrame()
+    assert.match(filtered, /indexing transcripts \d+\/12 · after:2020-01-02/, "progress stays ahead of filters\n" + filtered)
+    for (let i = 0; i < 16; i++) harness.setup.mockInput.pressBackspace()
     await new Promise((resolve) => setTimeout(resolve, 700))
     await harness.setup.flush()
     await harness.setup.flush()
@@ -982,6 +988,11 @@ await check("picker structured filters hide non-matching rows and suppress trans
       assert.ok(!frame.includes("↳"), "dir filter must not show transcript excerpt\n" + frame)
       assert.ok(!frame.includes("transcript match"), "dir filter must not label row as transcript match\n" + frame)
       assert.ok(frame.includes("dir:docs"), "active dir filter shown in status line\n" + frame)
+      await dirHarness.setup.mockInput.typeText(" after:2020-01-02 before:999999999w")
+      await settle(150)
+      await dirHarness.setup.flush()
+      frame = dirHarness.setup.captureCharFrame()
+      assert.ok(frame.includes("dir:docs · after:2020-01-02 · before:1970-01-01"), "date filters show their values\n" + frame)
     } finally { dirHarness.close() }
   } finally { harness.close() }
 })
