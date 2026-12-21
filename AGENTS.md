@@ -91,7 +91,10 @@ the schema below. Keystrokes never touch the database:
   in batches, atomically per file. Refresh only reclaims owned batch directories
   older than an hour whose local writer PID is gone. Keep unmarked legacy
   files and live writers intact. Publish the manifest last.
-  Extraction reads user `data.text` and assistant `data.content` text entries,
+  Extraction reads user `data.text` and assistant text parts from the
+  `session_part` table (newer OpenCode versions) or, in older databases, inline
+  `data.content` entries; previews, needs-input and the TUI read both layouts
+  too (`tests/fixture-parts.sql` converts a fixture to the new one). Parts are
   ordered by message `seq`, through files, never argv (no ARG_MAX limit); if
   any session fails, the published status is `stale` and that session stays
   uncached so the next refresh retries, otherwise `status = fresh`. Scope

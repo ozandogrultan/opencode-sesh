@@ -629,7 +629,7 @@ function makeApi(sessions, { latency = 0 } = {}) {
 {
   const entry = { id: "ses_excerpt", title: "Title Only", dir: "/project", group: "project", updated: 1 }
   const cached = loadDataLayer(async () => JSON.stringify({
-    cacheSchema: 3, cacheSession: "ses_excerpt", cacheUpdated: 1, title: "Title Only", fulltextLower: "title only A genuine transcript mention of widgets here",
+    cacheSchema: 4, cacheSession: "ses_excerpt", cacheUpdated: 1, title: "Title Only", fulltextLower: "title only A genuine transcript mention of widgets here",
   }))
   const index = await cached.buildSearchIndex(
     { client: { session: { messages: async () => { throw new Error("cache was ignored") } } } }, [entry],
@@ -655,7 +655,7 @@ function makeApi(sessions, { latency = 0 } = {}) {
 // and update time match the live entry; failed reads never count as indexed.
 {
   const entry = { id: "ses_fresh", title: "Fresh", dir: "/p", group: "p", updated: 500 }
-  const record = (over) => JSON.stringify({ cacheSchema: 3, cacheSession: entry.id, cacheUpdated: 500, title: "Fresh", fulltextLower: "fresh cachedtext", ...over })
+  const record = (over) => JSON.stringify({ cacheSchema: 4, cacheSession: entry.id, cacheUpdated: 500, title: "Fresh", fulltextLower: "fresh cachedtext", ...over })
   const live = (text) => ({ client: { session: { messages: async () => ({ data: [{ parts: [{ type: "text", text }] }] }) } } })
   const run = async (raw, api, query = async () => { throw new Error("no local") }) => {
     const progress = []
@@ -695,10 +695,10 @@ function makeApi(sessions, { latency = 0 } = {}) {
   const sqlite = new DatabaseSync(":memory:")
   try {
     sqlite.exec(`CREATE TABLE session_v2 (id TEXT, time_archived INTEGER, parent_id TEXT, time_updated INTEGER, time_busy INTEGER, time_idle INTEGER, time_suspended INTEGER);
-      CREATE TABLE session_message (session_id TEXT, seq INTEGER, type TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);`)
+      CREATE TABLE session_message (id INTEGER PRIMARY KEY, session_id TEXT, seq INTEGER, type TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);`)
     const addSession = sqlite.prepare("INSERT INTO session_v2 VALUES (?, 0, NULL, ?, ?, NULL, ?)")
     const addChildSession = sqlite.prepare("INSERT INTO session_v2 VALUES (?, 0, ?, ?, 1, NULL, 1)")
-    const addMessage = sqlite.prepare("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?)")
+    const addMessage = sqlite.prepare("INSERT INTO session_message (session_id, seq, type, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?)")
     const now = Date.now()
     for (const id of ["ses_question", "ses_stuck", "ses_answered", "ses_fresh", "ses_stuck_active", "ses_stuck_parent"]) {
       addSession.run(id, now, 1, 1)
@@ -778,6 +778,14 @@ function makeApi(sessions, { latency = 0 } = {}) {
     assert.equal(legacy.get("ses_idlequestion")?.reason, "question")
     assert.equal(legacy.get("ses_idlestuck")?.reason, "stuck")
     assert.equal(legacy.has("ses_answered"), false)
+
+    // Tool parts stored in session_part give the same details.
+    sqlite.exec(readFileSync(join(root, "tests/fixture-parts.sql"), "utf8"))
+    const partsClient = createDbClient(fakeWorkerFactory(sqlite))
+    assert.deepEqual(await queryWaitingDetails(partsClient.run), legacy)
+    sqlite.exec("INSERT INTO session_part SELECT message_id, session_id, -1, 'tool', NULL, 1, 1, '{bad' FROM session_part LIMIT 1")
+    assert.deepEqual(await queryWaitingDetails(partsClient.run), legacy, "a malformed part hides only itself")
+    partsClient.close()
   } finally {
     sqlite.close()
   }
@@ -1356,7 +1364,7 @@ function makeApi(sessions, { latency = 0 } = {}) {
     remoteIds.push(input.sessionID)
     return { data: [{ parts: [{ type: "text", text: "from remote" }] }] }
   } } } }, entries, undefined, undefined, async (sql, params) => {
-    if (++calls === 3) throw new Error("worker died")
+    if (!sql.includes("pragma_table_info") && ++calls === 3) throw new Error("worker died")
     return run(sql, params)
   }, new Map())
   assert.equal(calls, 3)
@@ -1364,6 +1372,41 @@ function makeApi(sessions, { latency = 0 } = {}) {
   assert.match(partial.get(entries[0].id), /answer-a 0/)
   assert.doesNotMatch(partial.get(entries[0].id), /from remote/)
   assert.match(partial.get(entries.at(-1).id), /from remote/)
+  sqlite.close()
+}
+
+// Assistant text stored in session_part is indexed like inline content, in
+// order, without tool or reasoning payloads, and counts toward batch bytes.
+{
+  const data = loadDataLayer()
+  const sqlite = new DatabaseSync(":memory:")
+  sqlite.exec("CREATE TABLE session_message (id INTEGER PRIMARY KEY, session_id TEXT, seq INTEGER, type TEXT, data TEXT, time_created INTEGER DEFAULT 1, time_updated INTEGER DEFAULT 1)")
+  const add = (sid, seq, type, body) => sqlite.prepare("INSERT INTO session_message (session_id, seq, type, data) VALUES (?, ?, ?, ?)").run(sid, seq, type, JSON.stringify(body))
+  const entries = ["ses_p1", "ses_p2"].map((id) => ({ id, title: id, dir: "/p", group: "p", updated: 5 }))
+  const never = { client: { session: { messages() { throw new Error("must stay local") } } } }
+  const filler = "x".repeat(Math.floor(data.TRANSCRIPT_BATCH_BYTES * 0.6))
+  for (const { id } of entries) {
+    add(id, 1, "user", { text: "ask" })
+    add(id, 2, "assistant", { content: [
+      { type: "reasoning", text: "SECRET" }, { type: "text", text: "first" },
+      { type: "tool", name: "shell", text: "SECRET", state: { output: "SECRET" } }, { type: "text", text: "second" },
+    ] })
+    add(id, 3, "user", { text: "again" })
+    add(id, 4, "assistant", { content: [{ type: "text", text: filler }] })
+  }
+  let batches = 0
+  const run = async (sql, params = []) => {
+    if (sql.startsWith("WITH msg")) batches++
+    return sqlite.prepare(sql).all(...params)
+  }
+  const inline = await data.buildSearchIndex(never, entries, undefined, undefined, run, new Map())
+  assert.equal(inline.get("ses_p1"), `ses_p1 /p ask first second again ${filler}`)
+  assert.equal(batches, 2)
+  sqlite.exec(readFileSync(join(root, "tests/fixture-parts.sql"), "utf8"))
+  batches = 0
+  const partsRun = (sql, params) => run(sql, params)
+  assert.deepEqual(await data.buildSearchIndex(never, entries, undefined, undefined, partsRun, new Map()), inline)
+  assert.equal(batches, 2, "session_part text bounds batches")
   sqlite.close()
 }
 
@@ -1379,7 +1422,7 @@ function makeApi(sessions, { latency = 0 } = {}) {
   for (const entry of entries) add(entry.id, 1, `hello ${entry.id}`)
   const calls = { signature: 0, extract: 0 }
   const run = async (sql, params = []) => {
-    calls[sql.startsWith("WITH msg") ? "extract" : "signature"]++
+    if (!sql.includes("pragma_table_info")) calls[sql.startsWith("WITH msg") ? "extract" : "signature"]++
     return sqlite.prepare(sql).all(...params)
   }
   const never = { client: { session: { messages() { throw new Error("must stay local") } } } }

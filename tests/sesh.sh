@@ -245,10 +245,10 @@ sleep 1
 "$list" --refresh --state-dir "$state" > /dev/null
 after=$(cache_mtime "$alpha_cache")
 [ "$before" = "$after" ] || { echo "warm refresh re-parsed an unchanged session" >&2; exit 1; }
-"$SESH_JQ" '.cacheSchema = 2 | .fulltextLower = "legacy_cache_poison"' "$alpha_cache" > "$fixture/legacy-cache.json"
+"$SESH_JQ" '.cacheSchema = 3 | .fulltextLower = "legacy_cache_poison"' "$alpha_cache" > "$fixture/legacy-cache.json"
 mv "$fixture/legacy-cache.json" "$alpha_cache"
 "$list" --refresh --state-dir "$state" > /dev/null
-"$SESH_JQ" -e '.cacheSchema == 3 and (.fulltextLower | contains("legacy_cache_poison") | not)' "$alpha_cache" > /dev/null
+"$SESH_JQ" -e '.cacheSchema == 4 and (.fulltextLower | contains("legacy_cache_poison") | not)' "$alpha_cache" > /dev/null
 sqlite3 "$SESH_DB" "UPDATE session_v2 SET time_updated = 1800000000000 WHERE id = 'ses_alpha';"
 add_part 'ses_alpha' 'msg_a4' 'user' 'text' 'brand new penguin discussion' 1800000000000
 "$list" --refresh --state-dir "$state" --query "penguin" > "$fixture/penguin.tsv"
@@ -569,6 +569,53 @@ cp "$SESH_DB" "$legacy_db"
 sqlite3 "$legacy_db" "ALTER TABLE session_v2 DROP COLUMN time_busy; ALTER TABLE session_v2 DROP COLUMN time_idle; ALTER TABLE session_v2 DROP COLUMN time_suspended;"
 legacy_ids="$(SESH_DB="$legacy_db" "$PACKAGE_DIR/bin/sesh-waiting.sh" --json | "$SESH_JQ" -r 'map(.id) | sort | join(",")')"
 [ "$legacy_ids" = 'ses_waitcrash,ses_waitidle,ses_waitq,ses_waitstuck' ] || { echo "legacy waiting set wrong: $legacy_ids" >&2; exit 1; }
+
+# Databases that keep assistant content in session_part give the same waiting
+# set, search records and previews as inline content.
+inline_db="$fixture/layout-inline.db"; parts_db="$fixture/layout-parts.db"
+cp "$SESH_DB" "$inline_db"
+sqlite3 "$inline_db" <<'SQL'
+INSERT INTO session_v2 (id, directory, title, time_created, time_updated) VALUES ('ses_layout', '/work/layout', 'Layout', 1700000000000, 1700000000000);
+INSERT INTO session_message VALUES
+  ('msg_l1', 'ses_layout', 'user', 1, 1700000000000, 1700000000000, '{"text":"layout question"}'),
+  ('msg_l2', 'ses_layout', 'assistant', 2, 1700000000000, 1700000000000, '{"content":[{"type":"reasoning","text":"LAYOUT_SECRET"},{"type":"text","text":"layoutreply one"},{"type":"tool","name":"shell","state":{"status":"completed","output":"LAYOUT_SECRET"}},{"type":"text","text":"layoutreply two"}]}');
+SQL
+cp "$inline_db" "$parts_db"
+sqlite3 "$parts_db" < "$PACKAGE_DIR/tests/fixture-parts.sql"
+[ "$(sqlite3 "$parts_db" "SELECT count(*) FROM session_message m, json_each(m.data, '\$.content')")" = 0 ]
+parts_ids="$(SESH_DB="$parts_db" "$PACKAGE_DIR/bin/sesh-waiting.sh" --json | "$SESH_JQ" -r 'map(.id) | sort | join(",")')"
+[ "$parts_ids" = "$waiting_ids" ] || { echo "parts waiting set wrong: $parts_ids" >&2; exit 1; }
+for layout in inline parts; do
+  layout_db="$fixture/layout-$layout.db"; layout_state="$fixture/state-$layout"
+  SESH_DB="$layout_db" SESH_CACHE_DIR="$fixture/cache-$layout" "$list" --refresh --state-dir "$layout_state" > /dev/null
+  [ "$(cat "$layout_state/status")" = fresh ]
+  "$SESH_JQ" -s -e 'any(.[]; .sessionId == "ses_layout" and (.searchText | endswith(" layout question layoutreply one layoutreply two")))' "$layout_state/snapshot.jsonl" > /dev/null \
+    || { echo "$layout layout: assistant text not indexed" >&2; exit 1; }
+  SESH_DB="$layout_db" "$preview" "$layout_state" ses_layout > "$fixture/preview-$layout.txt"
+  grep -Fq 'layoutreply two' "$fixture/preview-$layout.txt" || { echo "$layout layout: preview lacks replies" >&2; exit 1; }
+done
+grep -Fq 'LAYOUT_SECRET' "$fixture/preview-parts.txt" && { echo 'preview leaked non-text parts' >&2; exit 1; }
+cmp "$fixture/preview-inline.txt" "$fixture/preview-parts.txt"
+cmp "$fixture/state-inline/snapshot.jsonl" "$fixture/state-parts/snapshot.jsonl"
+# A malformed part hides only itself.
+sqlite3 "$parts_db" "INSERT INTO session_part SELECT message_id, session_id, -1, 'tool', NULL, 1, 1, '{bad' FROM session_part WHERE session_id = 'ses_waitq' LIMIT 1;"
+[ "$(SESH_DB="$parts_db" "$PACKAGE_DIR/bin/sesh-waiting.sh" --json | "$SESH_JQ" -r 'map(.id) | sort | join(",")')" = "$waiting_ids" ]
+# A failed layout probe is an error, never "nothing is waiting": prune relies on it.
+cat > "$fixture/probe-fails" <<'SH'
+#!/bin/sh
+case "$*" in *sqlite_master*session_part*) exit 1 ;; esac
+exec sqlite3 "$@"
+SH
+chmod +x "$fixture/probe-fails"
+if SESH_SQLITE="$fixture/probe-fails" SESH_DB="$parts_db" "$PACKAGE_DIR/bin/sesh-waiting.sh" --json > /dev/null 2>&1; then
+  echo 'failed layout probe reported an empty waiting set' >&2; exit 1
+fi
+# A snapshot published by a version that ignored session_part is rebuilt.
+perl -pi -e 's/^sesh-manifest-\d+/sesh-manifest-1/' "$fixture/state-parts/input-manifest"
+printf '{}\n' > "$fixture/state-parts/snapshot.jsonl"
+touch "$fixture/state-parts/input-manifest"
+SESH_DB="$parts_db" SESH_CACHE_DIR="$fixture/cache-parts" "$list" --refresh --state-dir "$fixture/state-parts" > /dev/null
+cmp "$fixture/state-inline/snapshot.jsonl" "$fixture/state-parts/snapshot.jsonl"
 
 # 23. Prune deletes stale sessions only: never pinned, waiting, fresh or
 # already archived ones. Non-TTY runs need --yes; --dry-run changes nothing.
@@ -914,7 +961,7 @@ bt_mvs=$(wc -l < "$bt/mv.log" | tr -d ' ')
 [ "$bt_mvs" -lt 30 ] || { echo "cold refresh made $bt_mvs mv calls (expected < 30)" >&2; exit 1; }
 [ "$(cat "$bt/s-cold/status")" = fresh ]
 [ "$(bt_cache_count)" = "$bt_n" ] || { echo "expected $bt_n caches, found $(bt_cache_count)" >&2; exit 1; }
-"$SESH_JQ" -s -e --argjson n "$bt_n" 'length == $n and all(.[]; .cacheSchema == 3 and .cacheSession == .sessionId and .cacheParts == 1 and (.fulltextLower | test("batchword[0-9]+ body")) and .source == "opencode" and .title != "")' "$bt_ext"/ses_batch*.json >/dev/null
+"$SESH_JQ" -s -e --argjson n "$bt_n" 'length == $n and all(.[]; .cacheSchema == 4 and .cacheSession == .sessionId and .cacheParts == 1 and (.fulltextLower | test("batchword[0-9]+ body")) and .source == "opencode" and .title != "")' "$bt_ext"/ses_batch*.json >/dev/null
 "$SESH_JQ" -e '.sessionId == "ses_batch415" and (.fulltextLower | contains("batchword415 body")) and .cwd == $d' --arg d "$one" "$bt_ext/ses_batch415.json" >/dev/null
 [ -z "$(find "$bt_ext" -maxdepth 1 -name 'ses_batch*.json' ! -perm 600 -print -quit)" ] || { echo 'cache file not mode 600' >&2; exit 1; }
 [ "$(mode "$bt_ext")" = 700 ]
@@ -953,7 +1000,7 @@ rm -f "$bt/gate-reached" "$bt/gate-release"
 [ "$(bt_cache_count)" = "$bt_total" ]
 bt_no_batch
 cmp "$bt/s-a/snapshot.jsonl" "$bt/s-b/snapshot.jsonl"
-"$SESH_JQ" -s -e --argjson n "$bt_total" 'length == $n and all(.[]; .cacheSchema == 3 and .cacheParts == 1)' "$bt_ext"/ses_batch*.json >/dev/null
+"$SESH_JQ" -s -e --argjson n "$bt_total" 'length == $n and all(.[]; .cacheSchema == 4 and .cacheParts == 1)' "$bt_ext"/ses_batch*.json >/dev/null
 [ -z "$(find "$bt_ext" -maxdepth 1 -name 'ses_batch*.json' ! -perm 600 -print -quit)" ]
 
 # Tabs, newlines, backslashes, quotes and unicode survive the awk staging.

@@ -996,7 +996,9 @@ const CANDIDATES_CTE = `cand AS (
   WHERE time_suspended IS NOT NULL AND parent_id IS NULL AND COALESCE(time_archived, 0) = 0
     AND time_busy > COALESCE(time_idle, 0)
 ), `
-const LIVE_TOOLS_CTE = (sessionFilter: string, prefilter = false) => `
+// Newer databases keep assistant content in session_part, older ones inline in
+// data.content. With `parts`, `sessionFilter` (and its parameters) appears twice.
+const LIVE_TOOLS_CTE = (sessionFilter: string, prefilter: boolean, parts: boolean) => `
 WITH ${prefilter ? CANDIDATES_CTE : ""}live AS (
   SELECT m.session_id AS session_id, m.seq AS seq,
     json_extract(c.value, '$.name') AS name,
@@ -1008,7 +1010,17 @@ WITH ${prefilter ? CANDIDATES_CTE : ""}live AS (
     AND json_extract(c.value, '$.type') = 'tool'
     AND json_extract(c.value, '$.state.status') IN ('pending', 'running')${sessionFilter}${
       prefilter ? "\n    AND m.session_id IN (SELECT id FROM cand)" : ""
-    }
+    }${parts ? `
+  UNION ALL
+  SELECT m.session_id, m.seq,
+    json_extract(p.data, '$.name'),
+    json_extract(p.data, '$.state.status'),
+    COALESCE(json_extract(p.data, '$.time.created'), p.time_created)
+  FROM session_message m JOIN session_part p ON p.message_id = m.id
+  WHERE m.type = 'assistant' AND p.type = 'tool'
+    AND CASE WHEN json_valid(p.data) THEN json_extract(p.data, '$.state.status') END IN ('pending', 'running')${sessionFilter}${
+      prefilter ? "\n    AND m.session_id IN (SELECT id FROM cand)" : ""
+    }` : ""}
 )`
 const QUESTION_OPEN = `live.name = 'question'
   AND NOT EXISTS (
@@ -1017,7 +1029,7 @@ const QUESTION_OPEN = `live.name = 'question'
 const NO_RECENT_ACTIVITY = (sessionIdExpr: string, stuckBefore: number) => `NOT EXISTS (
       SELECT 1 FROM session_message r JOIN session_v2 f ON f.id = r.session_id
       WHERE (f.id = ${sessionIdExpr} OR f.parent_id = ${sessionIdExpr}) AND r.time_updated >= ${stuckBefore})`
-const NEEDS_INPUT_SQL = (stuckBefore: number, prefilter = false) => `${LIVE_TOOLS_CTE("", prefilter)}
+const NEEDS_INPUT_SQL = (stuckBefore: number, prefilter: boolean, parts: boolean) => `${LIVE_TOOLS_CTE("", prefilter, parts)}
 SELECT s.id AS id,
   CASE WHEN EXISTS (SELECT 1 FROM live WHERE live.session_id = s.id AND ${QUESTION_OPEN})
     THEN 'question' ELSE 'stuck' END AS reason
@@ -1031,27 +1043,31 @@ WHERE COALESCE(s.time_archived, 0) = 0
       AND ${NO_RECENT_ACTIVITY("s.id", stuckBefore)}))
 ORDER BY s.time_updated DESC`
 
-const inFlightSupport = new WeakMap<DbRun, Promise<boolean>>()
-function hasInFlightColumns(run: DbRun): Promise<boolean> {
-  let known = inFlightSupport.get(run)
-  if (!known) {
-    known = run("SELECT name FROM pragma_table_info('session_v2')").then(
-      (rows) => {
-        const names = new Set((rows as { name?: unknown }[]).map((row) => row?.name))
-        return IN_FLIGHT_COLUMNS.every((name) => names.has(name))
-      },
-      () => {
-        inFlightSupport.delete(run)
-        return false
-      },
-    )
-    inFlightSupport.set(run, known)
+function columnProbe(table: string, columns: string[]): (run: DbRun) => Promise<boolean> {
+  const support = new WeakMap<DbRun, Promise<boolean>>()
+  return (run) => {
+    let known = support.get(run)
+    if (!known) {
+      known = run(`SELECT name FROM pragma_table_info('${table}')`).then(
+        (rows) => {
+          const names = new Set((rows as { name?: unknown }[]).map((row) => row?.name))
+          return columns.every((name) => names.has(name))
+        },
+        () => {
+          support.delete(run)
+          return false
+        },
+      )
+      support.set(run, known)
+    }
+    return known
   }
-  return known
 }
+const hasInFlightColumns = columnProbe("session_v2", IN_FLIGHT_COLUMNS)
+const hasSessionParts = columnProbe("session_part", ["message_id", "ordinal", "type", "data"])
 
 async function queryWaitingIds(run: DbRun): Promise<Map<string, string>> {
-  const rows = (await run(NEEDS_INPUT_SQL(Date.now() - STUCK_AFTER_MS, await hasInFlightColumns(run)))) as {
+  const rows = (await run(NEEDS_INPUT_SQL(Date.now() - STUCK_AFTER_MS, await hasInFlightColumns(run), await hasSessionParts(run)))) as {
     id: unknown
     reason: unknown
   }[]
@@ -1118,14 +1134,15 @@ async function queryWaitingDetails(run: DbRun): Promise<Map<string, WaitingDetai
   )
   const ids = [...details.keys()]
   const cutoff = Date.now() - STUCK_AFTER_MS
+  const parts = await hasSessionParts(run)
   for (let i = 0; i < ids.length; i += 200) {
     const batch = ids.slice(i, i + 200)
-    const rows = (await run(`${LIVE_TOOLS_CTE(` AND m.session_id IN (${batch.map(() => "?").join(",")})`)}
+    const rows = (await run(`${LIVE_TOOLS_CTE(` AND m.session_id IN (${batch.map(() => "?").join(",")})`, false, parts)}
 SELECT live.session_id AS id,
   MIN(CASE WHEN ${QUESTION_OPEN} THEN live.created END) AS question_since,
   MIN(CASE WHEN live.status = 'running' AND live.created < ${cutoff} THEN live.created END) AS stuck_since
 FROM live
-GROUP BY live.session_id`, batch)) as { id: string; question_since: number | null; stuck_since: number | null }[]
+GROUP BY live.session_id`, parts ? [...batch, ...batch] : batch)) as { id: string; question_since: number | null; stuck_since: number | null }[]
     for (const row of rows) {
       const detail = details.get(row.id)
       if (!detail) continue
@@ -1139,10 +1156,10 @@ GROUP BY live.session_id`, batch)) as { id: string; question_since: number | nul
 // Text parts only, extracted inside SQLite so tool and reasoning payloads never
 // reach the caller. The CASE guards keep json_extract away from malformed rows
 // and non-object parts, which SQL AND ordering alone would not.
-function transcriptTextQuery(count: number): string {
+function transcriptTextQuery(count: number, parts: boolean): string {
   const placeholders = Array.from({ length: count }, () => "?").join(",")
   return `WITH msg AS (
-  SELECT session_id AS sid, seq, rowid AS rid, CASE WHEN json_valid(data) THEN data END AS doc
+  SELECT session_id AS sid, seq, rowid AS rid,${parts ? " id, type," : ""} CASE WHEN json_valid(data) THEN data END AS doc
   FROM session_message
   WHERE session_id IN (${placeholders}) AND type IN ('user', 'assistant')
 ), parts AS (
@@ -1156,7 +1173,14 @@ function transcriptTextQuery(count: number): string {
         THEN json_extract(item.value, '$.text') END
     END AS text
   FROM msg, json_each(msg.doc, '$.content') AS item
-  WHERE json_type(msg.doc, '$.content') = 'array'
+  WHERE json_type(msg.doc, '$.content') = 'array'${parts ? `
+  UNION ALL
+  SELECT msg.sid, msg.seq, msg.rid, 1 + p.ordinal AS part,
+    CASE WHEN json_valid(p.data) THEN
+      CASE WHEN json_type(p.data, '$.text') = 'text' THEN json_extract(p.data, '$.text') END
+    END AS text
+  FROM msg JOIN session_part p ON p.message_id = msg.id
+  WHERE msg.type = 'assistant' AND p.type = 'text'` : ""}
 )
 SELECT sid, text FROM parts WHERE text IS NOT NULL AND text <> '' ORDER BY sid, seq, rid, part`
 }
@@ -1171,9 +1195,11 @@ const clearTranscriptCache = () => transcriptCache.clear()
 // latest message timestamp, plus the payload size that bounds extraction
 // batches. octet_length() reads the stored size, never the payload; length()
 // would read every payload to count characters.
-function transcriptSignatureQuery(count: number): string {
+function transcriptSignatureQuery(count: number, parts: boolean): string {
   const placeholders = Array.from({ length: count }, () => "?").join(",")
-  return `SELECT session_id AS sid, COUNT(*) AS n, MAX(time_updated) AS m, SUM(octet_length(data)) AS bytes
+  return `SELECT session_id AS sid, COUNT(*) AS n, MAX(time_updated) AS m, SUM(octet_length(data))${parts ? ` + COALESCE((
+  SELECT SUM(octet_length(p.data)) FROM session_part p
+  WHERE p.session_id = session_message.session_id AND p.type = 'text'), 0)` : ""} AS bytes
 FROM session_message
 WHERE session_id IN (${placeholders}) AND type IN ('user', 'assistant')
 GROUP BY session_id`
@@ -1209,6 +1235,8 @@ async function buildSearchIndex(
   if (!active()) return index
   let signatures: Map<string, TranscriptSignature> | undefined = new Map()
   try {
+    const parts = await hasSessionParts(run)
+    if (!active()) return index
     // `entries` must be the full session list: sessions missing from it are pruned.
     const idSet = new Set(ids)
     for (const sid of cache.keys()) if (!idSet.has(sid)) cache.delete(sid)
@@ -1218,7 +1246,7 @@ async function buildSearchIndex(
     try {
       for (let i = 0; i < ids.length; i += SIGNATURE_CHUNK) {
         const chunk = ids.slice(i, i + SIGNATURE_CHUNK)
-        const rows = (await run(transcriptSignatureQuery(chunk.length), chunk)) as (TranscriptSignature & { sid: string })[]
+        const rows = (await run(transcriptSignatureQuery(chunk.length, parts), chunk)) as (TranscriptSignature & { sid: string })[]
         if (!active()) return index
         for (const row of rows) signatures.set(row.sid, row)
       }
@@ -1228,7 +1256,7 @@ async function buildSearchIndex(
     }
     const sigs = signatures && new Map(entries.map((entry) => {
       const row = signatures?.get(entry.id)
-      return [entry.id, `${entry.updated}:${row?.n ?? 0}:${row?.m ?? 0}:${row?.bytes ?? 0}`]
+      return [entry.id, `${entry.updated}:${row?.n ?? 0}:${row?.m ?? 0}:${row?.bytes ?? 0}:${parts}`]
     }))
     const stale: string[] = []
     for (const id of ids) {
@@ -1258,7 +1286,7 @@ async function buildSearchIndex(
 
     for (const batch of batches) {
       if (!active()) break
-      const rows = (await run(transcriptTextQuery(batch.length), batch)) as { sid: string; text: string }[]
+      const rows = (await run(transcriptTextQuery(batch.length, parts), batch)) as { sid: string; text: string }[]
       if (!active()) break
       const texts = new Map<string, string[]>()
       for (const row of rows) {
@@ -1319,7 +1347,7 @@ async function buildSearchIndexRemote(
         if (!active()) return
         const record = JSON.parse(raw) as { fulltextLower?: unknown; title?: unknown; cacheSchema?: unknown; cacheSession?: unknown; cacheUpdated?: unknown; cacheParts?: unknown; cacheMax?: unknown }
         const current = updated.get(id)
-        if (record?.cacheSchema !== 3 || record.cacheSession !== id || current === undefined ||
+        if (record?.cacheSchema !== 4 || record.cacheSession !== id || current === undefined ||
             record.cacheUpdated !== current || typeof record.fulltextLower !== "string") {
           throw new Error("invalid or stale extraction cache")
         }

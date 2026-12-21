@@ -71,8 +71,12 @@ PREFILTER=''
 SESSION_FILTER=''
 [ -z "$SESSION" ] || SESSION_FILTER="AND s.id = '$SESSION'"
 HAS_COLUMNS=0
+HAS_PARTS=0
 if [ -n "$SQLITE_BIN" ]; then
   HAS_COLUMNS=$("$SQLITE_BIN" -readonly "$DB_PATH" "SELECT count(*) = 3 FROM pragma_table_info('session_v2') WHERE name IN ('time_busy', 'time_idle', 'time_suspended');" 2>/dev/null || echo 0)
+  # Fail rather than guess: prune treats an empty result as nothing waiting.
+  HAS_PARTS=$("$SQLITE_BIN" -readonly "$DB_PATH" "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'session_part';") \
+    || { echo 'sesh: could not read the session database' >&2; exit 1; }
 fi
 if [ "$HAS_COLUMNS" = 1 ]; then
   CANDIDATES="cand AS (
@@ -83,6 +87,20 @@ if [ "$HAS_COLUMNS" = 1 ]; then
   PREFILTER="AND m.session_id IN (SELECT id FROM cand)"
 elif [ -n "$SESSION" ]; then
   PREFILTER="AND m.session_id = '$SESSION'"
+fi
+
+# Newer databases keep tool parts in session_part, older ones inline.
+PARTS_LIVE=''
+if [ "$HAS_PARTS" != 0 ]; then
+  PARTS_LIVE="UNION ALL
+  SELECT m.session_id, m.seq,
+    json_extract(p.data, '\$.name'),
+    json_extract(p.data, '\$.state.status'),
+    COALESCE(json_extract(p.data, '\$.time.created'), p.time_created)
+  FROM session_message m JOIN session_part p ON p.message_id = m.id
+  WHERE m.type = 'assistant' AND p.type = 'tool'
+    AND CASE WHEN json_valid(p.data) THEN json_extract(p.data, '\$.state.status') END IN ('pending', 'running')
+    $PREFILTER"
 fi
 
 read -r -d '' QUERY <<SQL || true
@@ -97,6 +115,7 @@ WITH ${CANDIDATES}live AS (
     AND json_extract(c.value, '\$.type') = 'tool'
     AND json_extract(c.value, '\$.state.status') IN ('pending', 'running')
     $PREFILTER
+  $PARTS_LIVE
 )
 SELECT s.id AS id, s.directory AS directory, s.title AS title, s.time_updated AS updated,
   CASE WHEN EXISTS (

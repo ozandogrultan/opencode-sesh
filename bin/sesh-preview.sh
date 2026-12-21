@@ -23,9 +23,14 @@ fi
 
 SQLITE_BIN=${SESH_SQLITE:-}
 if [ -z "$SQLITE_BIN" ] && command -v sqlite3 >/dev/null 2>&1; then SQLITE_BIN=sqlite3; fi
-SQL="SELECT json_object('role', type) AS msg, json_object('type', 'text', 'text', json_extract(data, '\$.text')) AS part, seq, -1 AS ordinal FROM session_message WHERE session_id = '$session_id' AND type = 'user' AND json_type(data, '\$.text') = 'text'
-UNION ALL SELECT json_object('role', m.type) AS msg, c.value AS part, m.seq, CAST(c.key AS INTEGER) AS ordinal FROM session_message m, json_each(m.data, '\$.content') c WHERE m.session_id = '$session_id' AND m.type = 'assistant' AND json_extract(c.value, '\$.type') = 'text' ORDER BY seq DESC, ordinal DESC LIMIT 200;"
 [ -n "$SQLITE_BIN" ] || { echo "(sqlite3 is required for previews)"; exit 0; }
+# Newer databases keep assistant content in session_part, older ones inline.
+PARTS_SQL=''
+has_parts=$("$SQLITE_BIN" -readonly "$DB_PATH" "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'session_part';" 2>/dev/null) \
+  || { echo "(opencode database is unavailable)"; exit 0; }
+[ "$has_parts" = 0 ] || PARTS_SQL="UNION ALL SELECT json_object('role', m.type), p.data, m.seq, p.ordinal FROM session_part p JOIN session_message m ON m.id = p.message_id WHERE p.session_id = '$session_id' AND p.type = 'text' AND m.type = 'assistant'"
+SQL="SELECT json_object('role', type) AS msg, json_object('type', 'text', 'text', json_extract(data, '\$.text')) AS part, seq, -1 AS ordinal FROM session_message WHERE session_id = '$session_id' AND type = 'user' AND json_type(data, '\$.text') = 'text'
+UNION ALL SELECT json_object('role', m.type) AS msg, c.value AS part, m.seq, CAST(c.key AS INTEGER) AS ordinal FROM session_message m, json_each(m.data, '\$.content') c WHERE m.session_id = '$session_id' AND m.type = 'assistant' AND json_extract(c.value, '\$.type') = 'text' $PARTS_SQL ORDER BY seq DESC, ordinal DESC LIMIT 200;"
 rows=$("$SQLITE_BIN" -json -readonly "$DB_PATH" "$SQL" 2>/dev/null) || rows=''
 [ -n "$rows" ] || { echo "(no displayable transcript messages)"; exit 0; }
 

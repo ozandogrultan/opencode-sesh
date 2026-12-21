@@ -412,7 +412,7 @@ refresh() {
   # untouched since the manifest was published.
   local pins_json manifest="$STATE_DIR/input-manifest" published="$STATE_DIR/snapshot.published"
   pins_json=$("${BASH_SOURCE[0]%/*}/sesh-pins.sh" read) || { set_status 'stale: snapshot construction failed; showing last good snapshot'; return 1; }
-  printf '%s\0' sesh-manifest-1 "$DB_PATH" "$CACHE_DIR" "$SCOPE_CWD" "$LIMIT" "$INCLUDE_ARCHIVED" "$pins_json" > "$scratch/manifest"
+  printf '%s\0' sesh-manifest-2 "$DB_PATH" "$CACHE_DIR" "$SCOPE_CWD" "$LIMIT" "$INCLUDE_ARCHIVED" "$pins_json" > "$scratch/manifest"
   cat "$sessions" "$parts" >> "$scratch/manifest"
   if [ -f "$manifest" ] && [ -f "$SNAPSHOT" ] && [ "$SNAPSHOT" -ef "$published" ] \
      && [ "$(cat "$STATUS" 2>/dev/null || true)" = fresh ] && cmp -s "$scratch/manifest" "$manifest" \
@@ -434,7 +434,7 @@ refresh() {
     | ($parts[0] | map({key:.session_id, value:.}) | from_entries) as $stats
     | [$sessions[0][] | . + {partCount: ($stats[.id].n // 0), partMax: ($stats[.id].m // 0)}] as $meta
     | ($meta | map({key:.id, value:.}) | from_entries) as $byId
-    | [$caches[0][]? | select(.cacheSchema == 3 and (.sessionId | type) == "string")
+    | [$caches[0][]? | select(.cacheSchema == 4 and (.sessionId | type) == "string")
        | select($byId[.sessionId] as $m | $m != null and .cacheUpdated == $m.time_updated and .cacheParts == $m.partCount and .cacheMax == $m.partMax)] as $cached
     | ($cached | map({key: .sessionId, value:true}) | from_entries) as $cachedIds
     | {cached: $cached,
@@ -460,6 +460,8 @@ refresh() {
   # jq pass to assemble every record, instead of a query plus three jq processes
   # per session. Text still travels through files, never argv. Any failure leaves
   # every stale session uncached, so the next refresh retries them.
+  local has_parts parts_sql=''
+  has_parts=$("$SQLITE_BIN" -readonly "$DB_PATH" "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'session_part';" 2>/dev/null) || { set_status "$stats_failed"; return 1; }
   local extract_failed=0 parts_raw="$scratch/parts.jsonl" records="$scratch/records.jsonl"
   : > "$parts_raw"
   j=0
@@ -468,8 +470,10 @@ refresh() {
     for ((i = j; i < j + 200 && i < ${#stale_ids[@]}; i++)); do
       chunk="${chunk:+$chunk,}'${stale_ids[$i]}'"
     done
+    # Newer databases keep assistant content in session_part, older ones inline.
+    [ "$has_parts" = 0 ] || parts_sql="UNION ALL SELECT p.session_id, p.data, m.seq, p.ordinal FROM session_part p JOIN session_message m ON m.id = p.message_id WHERE p.session_id IN ($chunk) AND p.type = 'text' AND m.type = 'assistant'"
     if ! db_json "SELECT session_id, json_object('type', 'text', 'text', json_extract(data, '\$.text')) AS data, seq, -1 AS ordinal FROM session_message WHERE session_id IN ($chunk) AND type = 'user' AND json_type(data, '\$.text') = 'text'
-      UNION ALL SELECT m.session_id, c.value AS data, m.seq, CAST(c.key AS INTEGER) AS ordinal FROM session_message m, json_each(m.data, '\$.content') c WHERE m.session_id IN ($chunk) AND m.type = 'assistant' AND json_extract(c.value, '\$.type') = 'text' ORDER BY session_id, seq, ordinal;" 2>/dev/null \
+      UNION ALL SELECT m.session_id, c.value AS data, m.seq, CAST(c.key AS INTEGER) AS ordinal FROM session_message m, json_each(m.data, '\$.content') c WHERE m.session_id IN ($chunk) AND m.type = 'assistant' AND json_extract(c.value, '\$.type') = 'text' $parts_sql ORDER BY session_id, seq, ordinal;" 2>/dev/null \
       | "$JQ_BIN" -c '.[]?' >> "$parts_raw"; then
       extract_failed=1
       break
@@ -492,7 +496,7 @@ refresh() {
       | (if ($s.title // "") == ""
          then (($text | gsub("[\r\n]+"; " ") | if length > 70 then .[0:67] + "..." else . end) | select(length > 0) // "(untitled)")
          else $s.title end) as $title
-      | {cacheSchema: 3, cacheSession: $s.id,
+      | {cacheSchema: 4, cacheSession: $s.id,
          cacheUpdated: ($s.time_updated // 0), cacheParts: ($s.partCount // 0), cacheMax: ($s.partMax // 0),
          sessionId: $s.id, transcriptPath: "", source: "opencode",
          cwd: ($s.directory // ""),
