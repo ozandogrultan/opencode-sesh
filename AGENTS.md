@@ -97,7 +97,10 @@ the schema below. Keystrokes never touch the database:
   uncached so the next refresh retries, otherwise `status = fresh`. Scope
   (`--cwd`/toggle) and `--limit` apply at assembly, so metadata always covers
   the whole DB and pruning is always safe.
-- render (cheap, pure `jq`): reads the snapshot only. Filters on `searchText`
+- render reads the snapshot without accessing SQLite. For nonempty queries,
+  optional `rg` prefilters JSONL using the JSON-escaped lowercase query. Keep
+  the selected session in the candidates even if filtered out so the vanished
+  selection check stays accurate. `jq` filters on `searchText`
   (title + `fulltextLower`, both lowercased at extraction), groups by `cwd`,
   sorts groups/items by pins and recency, with current-project and title-match
   priority while searching, and renders the TSV. Notice rows (headers, a
@@ -127,7 +130,9 @@ rendered column; `trackingId` is fzf's `--id-nth`. Headers/notices carry an
 empty `sessionId` and are a selection no-op — keep that guard.
 
 One worker (`sesh-refresh-worker.sh`, per picker, TERMed on exit) serializes
-scans; fzf's `start`/`every(...)`/`change` bindings render only. Selection requests
+scans. Unchanged fresh snapshots increase the idle interval from 3 to 10 to
+30 seconds; changes, failures and explicit requests reset it. The fzf
+`start`/`every(...)`/`change` bindings render only. Selection requests
 a fresh poll (`request`/`wait`) before dispatch — skipped for `--print`,
 which is a pure snapshot lookup — and prints a progress line to stderr while it
 waits, because fzf has already exited and the terminal is idle. opencode has no

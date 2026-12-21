@@ -87,6 +87,25 @@ grep -Fq 'ses_beta' "$fixture/search.tsv" && { echo "title/body search leaked" >
 "$list" --state-dir "$state" --query "SECRET_TOOL_OUTPUT" > "$fixture/tool.tsv"
 grep -Fq 'ses_alpha' "$fixture/tool.tsv" && { echo "tool payload indexed" >&2; exit 1; }
 
+# A selected row outside the matches still exists. Only a genuinely missing
+# selection gets a notice, even when the query matches nothing.
+"$list" --state-dir "$state" --query WiDgEt --selected-id ses_beta > "$fixture/filtered.tsv"
+cmp "$fixture/search.tsv" "$fixture/filtered.tsv"
+"$list" --state-dir "$state" --query ses_beta --selected-id ses_missing > "$fixture/missing.tsv"
+grep -Fq 'Selected session is no longer available' "$fixture/missing.tsv"
+grep -Fq 'No sessions match' "$fixture/missing.tsv"
+awk -F'\t' '$2 != "" { exit 1 }' "$fixture/missing.tsv"
+mkdir "$fixture/broken-rg"
+cat > "$fixture/broken-rg/rg" <<'RG'
+#!/bin/bash
+head -n 1 "$SNAPSHOT_FIXTURE"
+exit 2
+RG
+chmod +x "$fixture/broken-rg/rg"
+SNAPSHOT_FIXTURE="$state/snapshot.jsonl" PATH="$fixture/broken-rg:$PATH" \
+  "$list" --state-dir "$state" --query widget > "$fixture/retry.tsv"
+cmp "$fixture/search.tsv" "$fixture/retry.tsv"
+
 # Pins survive refreshes, prioritize directories and sessions independently,
 # and never change the six-field TSV or the search/scope contract.
 "$pins" toggle-session ses_alpha > /dev/null
@@ -674,6 +693,11 @@ if "$list" --state-dir "$fixture/missing-state" >/dev/null 2>&1; then echo 'inva
 
 # 31. A completed partial index is usable for selection, unlike a failed scan.
 worker="$PACKAGE_DIR/bin/sesh-refresh-worker.sh"
+for intervals in '00 10 30' '3 08 30' '3 10 99999999999999999999'; do
+  # A nonexistent state dir also keeps a validation regression from starting a loop.
+  SESH_WORKER_POLL="$intervals" "$worker" worker --state-dir "$fixture/no-worker-state" 2>"$fixture/poll-error" && exit 1
+  grep -Fq 'invalid SESH_WORKER_POLL' "$fixture/poll-error"
+done
 wait_state="$fixture/wait-state"
 "$worker" init --state-dir "$wait_state"
 printf '1\n' > "$wait_state/worker-complete"
@@ -865,6 +889,10 @@ cmp "$bt/s-a/snapshot.jsonl" "$bt/s-b/snapshot.jsonl"
   .fulltextLower == (("Round trip " + $part.text) | ascii_downcase)
   and .title == "Round trip" and .sessionId == "ses_batchrt"
 ' "$bt_ext/ses_batchrt.json" >/dev/null
+for needle in $'A\tB\nC' 'C\D' 'ÜNÏ 日本語 🙂' 'E"Q' '\U0041' $'\033[0m'; do
+  "$list" --state-dir "$bt/s-a" --query "$needle" > "$bt/hits"
+  awk -F'\t' '$2 != "" { if ($2 != "ses_batchrt") exit 1; hits++ } END { if (hits != 1) exit 1 }' "$bt/hits"
+done
 
 # TERM while the publish rename is in flight: nothing is published, staging and
 # the lock are cleaned up, the last snapshot survives, and a retry succeeds.

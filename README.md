@@ -124,6 +124,8 @@ option+o          # inside opencode — picker
 - [opencode](https://opencode.ai), used at least once
 - `bash`, `jq`, and [`fzf`](https://github.com/junegunn/fzf) (modern stock build; run `sesh --check` to verify)
 - `sqlite3` — the picker queries the session DB directly
+- [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) optional — speeds up
+  terminal searches that match a small portion of your history
 - [`glow`](https://github.com/charmbracelet/glow) optional — styles the
   transcript preview as Markdown; without it the preview shows the plain
   Markdown, unchanged otherwise
@@ -320,8 +322,13 @@ The `bin/` readers query the opencode session
 store in SQLite (`session_v2` / `session_message`). Each refresh extracts session
 metadata and text-only parts into a persistent per-session cache keyed on
 `time_updated`, message count and the latest message timestamp, then atomically
-publishes a `snapshot.jsonl`. Every keystroke re-renders that snapshot with `jq`
-alone, so typing never starts competing database scans. Reasoning and tool
+publishes a `snapshot.jsonl`. Unchanged refreshes reuse the snapshot. Background
+scans start three seconds apart and back off to ten and then thirty seconds
+while the history stays unchanged. Selecting a session for resume or fork
+requests a fresh scan immediately.
+
+Typing searches the snapshot without querying SQLite. When installed, ripgrep
+narrows the candidate rows before `jq` checks matches and ranks results. Reasoning and tool
 payloads are never indexed or previewed, and session ids are validated before
 any SQL interpolation.
 

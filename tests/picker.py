@@ -483,5 +483,178 @@ if sys.argv[1:3] == ['api', 'session.fork']:
         )
 
 
+class WorkerBackoffTests(unittest.TestCase):
+    """Idle polling of bin/sesh-refresh-worker.sh against a stub list script."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="sesh-worker-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.state = self.root / "state"
+        stub = self.root / "list.py"
+        stub.write_text(
+            f"""#!{shutil.which("python3")}
+import os, sys, time
+state = sys.argv[sys.argv.index('--state-dir') + 1]
+with open(state + '/scans', 'a') as out:
+    out.write('%.3f\\n' % time.time())
+if os.path.exists(state + '/stub-fail'):
+    sys.exit(1)
+if os.path.exists(state + '/stub-change') or not os.path.exists(state + '/snapshot.jsonl'):
+    if os.path.exists(state + '/stub-change'):
+        os.unlink(state + '/stub-change')
+    with open(state + '/snap.tmp', 'w') as out:
+        out.write(str(time.time()))
+    os.rename(state + '/snap.tmp', state + '/snapshot.jsonl')
+with open(state + '/status', 'w') as out:
+    out.write('fresh\\n')
+"""
+        )
+        stub.chmod(0o700)
+        self.worker = str(ROOT / "bin/sesh-refresh-worker.sh")
+        self.env = dict(
+            os.environ,
+            SESH_LIST=str(stub),
+            SESH_JQ=shutil.which("jq") or "jq",
+            SESH_WORKER_POLL="30 30 30"
+            if self._testMethodName == "test_term_interrupts_long_idle_wait"
+            else "1 2 5",
+        )
+        subprocess.run(
+            [self.worker, "init", "--state-dir", str(self.state)],
+            env=self.env,
+            check=True,
+        )
+        self.proc = subprocess.Popen(
+            [self.worker, "worker", "--state-dir", str(self.state)],
+            env=self.env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(self.stop)
+
+    def stop(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+                self.fail("worker did not stop on TERM")
+
+    def scans(self):
+        path = self.state / "scans"
+        return [float(x) for x in path.read_text().split()] if path.exists() else []
+
+    def until(self, condition, what, timeout=30):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if condition():
+                return
+            time.sleep(0.05)
+        self.fail("timed out waiting for " + what)
+
+    def gaps(self):
+        scans = self.scans()
+        return [b - a for a, b in zip(scans, scans[1:])]
+
+    def request(self):
+        return subprocess.run(
+            [self.worker, "request", "--state-dir", str(self.state)],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
+    def settle_slow(self):
+        self.until(lambda: any(g >= 4.5 for g in self.gaps()), "slow interval")
+
+    def test_term_interrupts_long_idle_wait(self):
+        self.until(
+            lambda: (self.state / "worker-complete").read_text().strip() == "1",
+            "initial scan",
+        )
+        time.sleep(0.25)
+        self.proc.terminate()
+        self.proc.wait(timeout=1)
+        for name in ("worker.pid", "worker-wake", "worker-snapshot.mark"):
+            self.assertFalse((self.state / name).exists(), name)
+
+    def test_backoff_then_fast_to_slow(self):
+        self.settle_slow()
+        gaps = self.gaps()
+        slow = next(i for i, g in enumerate(gaps) if g >= 4.5)
+        self.assertTrue(all(g < 1.6 for g in gaps[:2]), gaps)
+        self.assertTrue(any(1.5 <= g < 3.5 for g in gaps[:slow]), gaps)
+
+    def test_malformed_request_recovers(self):
+        self.until(lambda: len(self.scans()) >= 1, "initial scan")
+        (self.state / "worker-request").write_text("invalid\n")
+        self.until(lambda: len(self.scans()) >= 2, "scan after invalid request")
+        self.assertEqual(self.request(), "1")
+        self.until(lambda: len(self.scans()) >= 3, "recovery scan")
+        self.assertIsNone(self.proc.poll())
+
+    def test_change_and_failure_reset_backoff(self):
+        self.settle_slow()
+        for flag in ("stub-change", "stub-fail"):
+            self.until(lambda: self.gaps()[-1] >= 4.5, "slow gap before " + flag)
+            (self.state / flag).write_text("")
+            count = len(self.scans())
+            self.until(lambda: len(self.scans()) > count, flag + " scan", 8)
+            if flag == "stub-fail":
+                self.until(
+                    lambda: (self.state / "status").read_text().startswith("stale:"),
+                    "failed scan status",
+                )
+                (self.state / flag).unlink()
+            count = len(self.scans())
+            self.until(lambda: len(self.scans()) > count, "scan after " + flag, 8)
+            self.assertLess(self.gaps()[-1], 1.6, flag)
+
+    def test_request_wakes_idle_worker_and_resets_backoff(self):
+        self.settle_slow()
+        self.until(lambda: self.gaps()[-1] >= 4.5, "fresh slow wait")
+        count = len(self.scans())
+        time.sleep(0.5)
+        start = time.time()
+        target = self.request()
+        self.until(lambda: len(self.scans()) > count, "woken scan", 3)
+        self.assertLess(self.scans()[count] - start, 1.0)
+        subprocess.run(
+            [
+                self.worker,
+                "wait",
+                "--state-dir",
+                str(self.state),
+                "--target",
+                target,
+                "--timeout",
+                "5",
+            ],
+            env=self.env,
+            check=True,
+        )
+        self.until(lambda: len(self.scans()) > count + 1, "post-request scan", 4)
+        self.assertLess(self.scans()[count + 1] - self.scans()[count], 1.6)
+
+    def test_stale_wakes_do_not_busy_loop_and_cleanup(self):
+        self.settle_slow()
+        self.until(lambda: self.gaps()[-1] >= 4.5, "fresh slow wait")
+        count = len(self.scans())
+        # Wake notifications with no new request must not trigger scans.
+        fd = os.open(self.state / "worker-wake", os.O_RDWR)
+        os.write(fd, b"\n" * 5)
+        os.close(fd)
+        time.sleep(2)
+        self.assertEqual(len(self.scans()), count)
+        self.proc.terminate()
+        self.proc.wait(5)
+        for name in ("worker.pid", "worker-wake", "worker-snapshot.mark"):
+            self.assertFalse((self.state / name).exists(), name)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

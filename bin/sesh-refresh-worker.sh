@@ -40,7 +40,12 @@ atomic_text() {
   printf '%s\n' "$contents" > "$tmp"
   mv -f "$tmp" "$dest"
 }
-request_number() { [ -f "$STATE_DIR/worker-request" ] && cat "$STATE_DIR/worker-request" 2>/dev/null || printf '0\n'; }
+request_number() {
+  local n=0
+  { IFS= read -r n < "$STATE_DIR/worker-request"; } 2>/dev/null || true
+  case "$n" in ''|*[!0-9]*) n=0;; esac
+  printf '%s\n' "$n"
+}
 
 case "$MODE" in
   init)
@@ -60,9 +65,13 @@ case "$MODE" in
     ;;
   request)
     current=$(request_number)
-    case "$current" in ''|*[!0-9]*) current=0;; esac
     current=$((current + 1))
     atomic_text "$STATE_DIR/worker-request" "$current"
+    # Wake an idle worker.  Opening read-write never blocks, even when no
+    # worker holds the FIFO; unread bytes vanish with the last open end.
+    if [ -p "$STATE_DIR/worker-wake" ]; then
+      { printf '\n' >&8; } 8<>"$STATE_DIR/worker-wake" 2>/dev/null || true
+    fi
     printf '%s\n' "$current"
     ;;
   wait)
@@ -94,24 +103,62 @@ case "$MODE" in
     # never hands it back, which would take the terminal away from the picker's
     # fzf and kill it as soon as this worker ran its next ordinary command.
     scan_pid=''; sleep_pid=''
+    # Idle polling backs off while consecutive fresh scans publish nothing new:
+    # 10s after three unchanged scans, 30s after six. A changed or failed
+    # scan, or any new request, returns to fast.
+    # SESH_WORKER_POLL="fast mid slow" overrides the seconds.
+    read -r FAST MID SLOW <<< "${SESH_WORKER_POLL:-3 10 30}" || true
+    STEPS=3
+    for v in "${FAST:-}" "${MID:-}" "${SLOW:-}"; do
+      [[ "$v" =~ ^[1-9][0-9]{0,5}$ ]] || { echo "sesh-refresh-worker: invalid SESH_WORKER_POLL" >&2; exit 2; }
+    done
+    wake="$STATE_DIR/worker-wake"; mark="$STATE_DIR/worker-snapshot.mark"
+    wake_ok=0
     cleanup() {
       # Only signal and reap children started by this worker; never search for
       # processes by name or touch another picker's state directory.
       if [ -n "$scan_pid" ]; then kill -TERM -- "-$scan_pid" 2>/dev/null || kill -TERM "$scan_pid" 2>/dev/null || true; wait "$scan_pid" 2>/dev/null || true; fi
       if [ -n "$sleep_pid" ]; then kill -TERM "$sleep_pid" 2>/dev/null || true; wait "$sleep_pid" 2>/dev/null || true; fi
-      rm -f "$STATE_DIR/worker-scan.pid" "$STATE_DIR/worker-sleep.pid" "$STATE_DIR/worker.pid"
+      rm -f "$STATE_DIR/worker-scan.pid" "$STATE_DIR/worker-sleep.pid" "$STATE_DIR/worker.pid" \
+        "$mark" "$wake"
     }
     trap cleanup EXIT
     trap 'exit 130' HUP INT TERM
     atomic_text "$STATE_DIR/worker.pid" "$$"
-    expedited=0
+    # The worker holds the FIFO read-write on fd 9 so requesters never block;
+    # without one, idle waits fall back to one-second sleeps.
+    if { [ -p "$wake" ] || mkfifo "$wake"; } 2>/dev/null && { exec 9<>"$wake"; } 2>/dev/null; then wake_ok=1; fi
+    # Waits up to $1 seconds, returning early once a request newer than $2
+    # exists.  FIFO path: one timed read per wake, so stale newlines from
+    # already-served requests only cost a loop pass.  Without a FIFO, one-second
+    # sleeps poll the request file.
+    idle_wait() {
+      local end=$((SECONDS + $1)) left
+      while :; do
+        left=$((end - SECONDS))
+        [ "$left" -gt 0 ] || return 0
+        if [ "$wake_ok" = 1 ]; then
+          read -r -t "$left" -u 9 _ 2>/dev/null || true
+        else
+          sleep 1 &
+          sleep_pid=$!
+          atomic_text "$STATE_DIR/worker-sleep.pid" "$sleep_pid"
+          wait "$sleep_pid" || true
+          sleep_pid=''
+          rm -f "$STATE_DIR/worker-sleep.pid"
+        fi
+        [ "$(request_number)" = "$2" ] || return 0
+      done
+    }
+    expedited=0; streak=0; last_serving=''
     while :; do
       # Capture the request before the scan. A request arriving during it is
       # deliberately served by the next scan, never mistaken for this one.
       serving=$(request_number)
-      case "$serving" in ''|*[!0-9]*) serving=0;; esac
+      [ "$serving" = "$last_serving" ] || streak=0
+      last_serving=$serving
       set -m
-      "$LIST" --refresh --refresh-only --wait-lock 3 --state-dir "$STATE_DIR" >/dev/null &
+      "$LIST" --refresh --refresh-only --wait-lock 3 --state-dir "$STATE_DIR" >/dev/null 9<&- &
       scan_pid=$!
       set +m
       atomic_text "$STATE_DIR/worker-scan.pid" "$scan_pid"
@@ -131,7 +178,6 @@ case "$MODE" in
           scan_status='stale: refresh worker scan failed'
         fi
         answered=$(request_number)
-        case "$answered" in ''|*[!0-9]*) answered=$serving;; esac
         [ "$answered" -ge "$serving" ] || answered=$serving
         if atomic_text "$STATE_DIR/status" "$scan_status"; then
           atomic_text "$STATE_DIR/worker-complete" "$answered"
@@ -139,6 +185,18 @@ case "$MODE" in
       fi
       scan_pid=''
       rm -f "$STATE_DIR/worker-scan.pid"
+      # Unchanged means the snapshot is still the very file the previous scan
+      # left (reuse keeps its inode; a rebuild renames a new one into place),
+      # so external edits, removals and failures all land on the fast path.
+      snap="$STATE_DIR/snapshot.jsonl"; status_now=''
+      { { IFS= read -r status_now < "$STATE_DIR/status"; } 2>/dev/null; } || true
+      if [ "$scan_rc" = 0 ] && [ "$status_now" = fresh ] && [ -f "$snap" ] && [ -f "$mark" ] && [ "$snap" -ef "$mark" ]; then
+        streak=$((streak + 1))
+      else
+        streak=0
+        rm -f "$mark"
+        if [ "$scan_rc" = 0 ] && [ -f "$snap" ]; then ln -f "$snap" "$mark" 2>/dev/null || true; fi
+      fi
       # A request that arrived during the scan just missed it, and making it
       # wait out the idle sleep first costs (rest of that scan) + 3 + (a full
       # scan) -- past the dispatcher's 12s budget on a cold history, where a
@@ -149,19 +207,16 @@ case "$MODE" in
       # number can skip the sleep only once, so a request that somehow stays
       # outstanding (an unwritable status, say) still falls back to the sleep.
       pending=$(request_number)
-      case "$pending" in ''|*[!0-9]*) pending=0;; esac
       served=$(cat "$STATE_DIR/worker-complete" 2>/dev/null || printf 0)
       case "$served" in ''|*[!0-9]*) served=0;; esac
       if [ "$pending" -gt "$served" ] && [ "$pending" != "$expedited" ]; then
         expedited=$pending
         continue
       fi
-      sleep 3 &
-      sleep_pid=$!
-      atomic_text "$STATE_DIR/worker-sleep.pid" "$sleep_pid"
-      wait "$sleep_pid" || true
-      sleep_pid=''
-      rm -f "$STATE_DIR/worker-sleep.pid"
+      if [ "$streak" -ge $((STEPS * 2)) ]; then interval=$SLOW
+      elif [ "$streak" -ge "$STEPS" ]; then interval=$MID
+      else interval=$FAST; fi
+      idle_wait "$interval" "$serving"
     done
     ;;
   *) usage ;;

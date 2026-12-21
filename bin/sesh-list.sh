@@ -69,10 +69,13 @@ if [ -f "$SETTINGS" ]; then
     and ((.archived // 0) == 0 or .archived == 1)
     and ((.cwd // "") | type) == "string"
   ' "$SETTINGS" >/dev/null 2>&1 || { echo 'sesh: invalid settings' >&2; exit 2; }
-  [ "$LIMIT_SET" = 1 ] || LIMIT=$("$JQ_BIN" -r '.limit' "$SETTINGS")
-  [ "$SCOPE_SET" = 1 ] || SCOPE_CWD=$("$JQ_BIN" -r '.scope' "$SETTINGS")
-  [ "$ARCHIVED_SET" = 1 ] || INCLUDE_ARCHIVED=$("$JQ_BIN" -r '.archived // 0' "$SETTINGS" 2>/dev/null || printf '0')
-  SCOPE_CWD_SETTING=$("$JQ_BIN" -r '.cwd // ""' "$SETTINGS" 2>/dev/null || true)
+  # A render only needs the snapshot; avoid four extra jq calls per keystroke.
+  if [ "$REFRESH" = 1 ] || [ "$TOGGLE_SCOPE" = 1 ] || [ "$HEADER" = 1 ]; then
+    [ "$LIMIT_SET" = 1 ] || LIMIT=$("$JQ_BIN" -r '.limit' "$SETTINGS")
+    [ "$SCOPE_SET" = 1 ] || SCOPE_CWD=$("$JQ_BIN" -r '.scope' "$SETTINGS")
+    [ "$ARCHIVED_SET" = 1 ] || INCLUDE_ARCHIVED=$("$JQ_BIN" -r '.archived // 0' "$SETTINGS" 2>/dev/null || printf '0')
+    SCOPE_CWD_SETTING=$("$JQ_BIN" -r '.cwd // ""' "$SETTINGS" 2>/dev/null || true)
+  fi
 fi
 [ "$SCOPE_SET" = 1 ] || [ -n "$SCOPE_CWD_SETTING" ] || SCOPE_CWD_SETTING=$PWD
 # An explicit --cwd both scopes and remembers the directory, so a later
@@ -158,6 +161,29 @@ render() {
   {
     [ -n "$notice" ] && printf '\t\tunknown\t%s%s%s\t\tnotice:action\n' "$YELLOW" "$notice" "$RESET"
     [ -n "$state" ] && [ "$state" != fresh ] && printf '\t\tunknown\t%s%s%s\t\tnotice:live-state\n' "$YELLOW" "$state" "$RESET"
+    # Buffer only rendered TSV so a failed prefilter cannot leak partial rows.
+    local rows
+    if [ -n "$QUERY" ] && command -v rg >/dev/null 2>&1 && rows=$(filter_snapshot | render_rows); then
+      printf '%s\n' "$rows"
+    else
+      render_rows < "$SNAPSHOT"
+    fi
+  } || printf '\t\tunknown\t%sSnapshot rendering failed; retry refresh%s\t\tnotice:render-error\n' "$YELLOW" "$RESET"
+}
+
+# Match the JSON encoding used in searchText. Include the selected row even
+# when filtered out so jq can distinguish it from a deleted session.
+filter_snapshot() {
+  local needle
+  needle=$("$JQ_BIN" -nr --arg q "$QUERY" '$q | ascii_downcase | tojson | .[1:-1]') || return 1
+  local patterns=(-e "$needle")
+  if valid_session_id "$SELECTED_ID"; then
+    patterns+=(-e "\"sessionId\":\"$SELECTED_ID\"")
+  fi
+  rg --no-config --color never -F "${patterns[@]}" -- "$SNAPSHOT" 2>/dev/null || [ "$?" = 1 ]
+}
+
+render_rows() {
     "$JQ_BIN" -sr --argjson pins "$("${BASH_SOURCE[0]%/*}/sesh-pins.sh" read)" --arg green "$GREEN" --arg cyan "$CYAN" --arg gray "$GRAY" --arg magenta "$MAGENTA" --arg red "$RED" --arg bold "$BOLD" --arg yellow "$YELLOW" --arg reset "$RESET" --arg query "$QUERY" --arg home "$HOME" --arg cwd "$PWD" --arg selected "$SELECTED_ID" '
       def ago($epoch):
         ((now - ($epoch | tonumber)) | floor) as $s
@@ -203,8 +229,7 @@ render() {
          | (if $s.archived == 1 then $yellow else $gray end) as $c
          | ($gray + (if $i == (($g.items|length)-1) then "└" else "├" end) + $reset) as $branch
           | [$s.agentId, $s.sessionId, $s.liveState, ($branch + " " + $c + (if ($s.sessionId as $id | $pins.sessions | index($id)) != null then "★ " else "" end) + ($s.title | gsub("[\u0000-\u001f\u007f-\u009f]";" ")) + (if $s.archived == 1 then " · archived" else "" end) + $reset + "  " + $gray + ago($s.updatedEpoch) + $reset), $s.cwd, $s.sessionId] | @tsv)))
-    ' "$SNAPSHOT"
-  } || printf '\t\tunknown\t%sSnapshot rendering failed; retry refresh%s\t\tnotice:render-error\n' "$YELLOW" "$RESET"
+    '
 }
 
 release_lock() { rm -f "$LOCK/pid" 2>/dev/null || true; rmdir "$LOCK" 2>/dev/null || true; }
