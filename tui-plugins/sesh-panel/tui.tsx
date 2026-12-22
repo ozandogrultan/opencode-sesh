@@ -1526,14 +1526,14 @@ function titleHighlightQuery(title: string, parsed: ParsedSearchQuery): string {
 
 // The index is title + directory + text parts. Start looking
 // after the metadata so a title match never masquerades as a transcript hit.
-function transcriptMatchExcerpt(indexed: string | undefined, entry: Entry, query: string): string | undefined {
+function transcriptMatchExcerpt(indexed: string | undefined, entry: Entry, query: string, lead?: number): string | undefined {
   const needle = parseSearchQuery(query).text
   if (!indexed || !needle) return undefined
   const transcriptStart = `${entry.title} ${entry.dir}`.length + 1
   // The newest match, which is also where the preview opens.
   const at = foldCase(indexed).lastIndexOf(needle)
   if (at < transcriptStart) return undefined
-  return matchExcerpt(indexed, at, needle.length, transcriptStart)
+  return matchExcerpt(indexed, at, needle.length, transcriptStart, lead)
 }
 
 // Lowercase without changing length ("İ" grows), so offsets fit the original.
@@ -2142,7 +2142,8 @@ function createListSearch(api: TuiPluginApi, entries: Accessor<Entry[]>, query: 
     status,
     text: () => parsed().text,
     titleQuery: (entry: Entry) => titleHighlightQuery(entry.title, parsed()),
-    excerpt: (entry: Entry) => transcriptMatchExcerpt(index().get(entry.id), entry, query()),
+    // A short lead keeps the match visible at the sidebar's width.
+    excerpt: (entry: Entry) => transcriptMatchExcerpt(index().get(entry.id), entry, query(), 10),
   }
 }
 

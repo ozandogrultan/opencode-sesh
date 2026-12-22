@@ -816,6 +816,21 @@ await check("a long sidebar list never squeezes out the search box", async () =>
   } finally { harness.close() }
 })
 
+await check("sidebar excerpts show the match at the host's sidebar width", async () => {
+  const harness = await createHarness({ width: 38, height: 30, source, sessions: [session(0, "Alpha title")],
+    texts: { ses_dlg0: "a long lead of words that comes before the needle and then some more words after it" } })
+  try {
+    const box = rowAt(await harness.sidebar(), "search…")
+    await harness.setup.mockMouse.click(box.x, box.y)
+    await harness.setup.flush()
+    await harness.setup.mockInput.typeText("needle")
+    await settle(150)
+    for (let i = 0; i < 4; i++) await harness.setup.flush()
+    const frame = harness.setup.captureCharFrame()
+    assert.match(frame, /↳ .*needle/, frame)
+  } finally { harness.close() }
+})
+
 await check("needs resize keeps a noninitial selected session visible", async () => {
   const entries = Array.from({ length: 30 }, (_, index) => session(index, `Unique title ${index}`))
   const harness = await createHarness({ width: 100, height: 40, sessions: entries, waiting: entries.map((entry) => entry.id), source })
