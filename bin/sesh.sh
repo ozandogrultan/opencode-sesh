@@ -150,7 +150,7 @@ while :; do
   # Ctrl-C at an action prompt also reaches this shell, which runs the trap
   # only once fzf returns. A handler (not '') leaves children interruptible.
   trap : INT
-  selection=$(FZF_DEFAULT_COMMAND='printf ""' FZF_DEFAULT_OPTS='' FZF_DEFAULT_OPTS_FILE='' "$SESH_FZF" --print-query --expect=ctrl-f --query="$query" --ansi --delimiter=$'\t' --with-nth=4 --id-nth=6 --disabled --layout=reverse --info=hidden --prompt='❯ ' \
+  selection=$(FZF_DEFAULT_COMMAND='printf ""' FZF_DEFAULT_OPTS='' FZF_DEFAULT_OPTS_FILE='' "$SESH_FZF" --print-query --query="$query" --ansi --delimiter=$'\t' --with-nth=4 --id-nth=6 --disabled --layout=reverse --info=hidden --prompt='❯ ' \
     --preview="$preview_cmd" --preview-window='right,50%,wrap,hidden' \
     --header-first --header="$header_line" \
     --bind='ctrl-p:toggle-preview' \
@@ -162,20 +162,24 @@ while :; do
     --bind="ctrl-s:track-current+execute-silent($pin_session_cmd)+reload-sync($cache_cmd)" \
     --bind="ctrl-d:track-current+execute-silent($pin_directory_cmd)+reload-sync($cache_cmd)" \
     --bind="change:bg-cancel+bg-transform:$q_worker publish $publish_args" \
-    --bind="load:transform:$q_worker position --state-dir $q_state" \
+    --bind="load:transform:$q_worker position --state-dir $q_state --selected-id {6}" \
+    --bind="enter:transform:$q_worker accept --state-dir $q_state --selected-id {6}" \
+    --bind="ctrl-f:transform:$q_worker accept --fork --state-dir $q_state --selected-id {6}" \
     --bind="start:transform-header($header_cmd)+reload-sync:$start_cmd" \
     --bind="every(3):bg-transform-header($header_cmd)+bg-transform:$q_worker publish --tick $publish_args")
 status=$?
 trap 'exit 130' INT
 set -e
-case "$status" in 0) ;; 1|130) exit 0;; *) echo "sesh: picker failed ($status)" >&2; exit "$status";; esac
-# --print-query precedes the --expect key (empty for Enter), then the row.
-query=${selection%%$'\n'*}
-selection=${selection#*$'\n'}
-key=${selection%%$'\n'*}
-selection=${selection#*$'\n'}
-session_id=$(printf '%s\n' "$selection" | cut -f2)
-tracking_id=$(printf '%s\n' "$selection" | cut -f6)
+case "$status" in 0|1) ;; 130) exit 0;; *) echo "sesh: picker failed ($status)" >&2; exit "$status";; esac
+# The query, then what the accept binding printed (key and chosen id), then the
+# row under the cursor. fzf exits 1 when there is no such row.
+{ IFS= read -r query; IFS= read -r key; IFS= read -r chosen; IFS= read -r row; } <<< "$selection" || true
+[ "$status" = 0 ] || [[ "$chosen" == ses_* ]] || exit 0
+case "$chosen" in
+  ses_*) session_id=$chosen tracking_id=$chosen ;;
+  '') session_id=$(printf '%s\n' "$row" | cut -f2); tracking_id=$(printf '%s\n' "$row" | cut -f6) ;;
+  *) session_id='' tracking_id=$chosen ;;
+esac
 if [ -z "$session_id" ]; then
   # Enter/Ctrl-F on a directory header or a notice row. Leave a one-shot
   # message for the reopened picker so the keypress visibly did something,

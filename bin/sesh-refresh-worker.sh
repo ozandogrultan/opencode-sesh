@@ -19,8 +19,9 @@ SELECTED_ID=''
 TICK=0
 START=0
 ROWS=''
+FORK=0
 
-usage() { echo "usage: ${0##*/} init|worker|render|publish|apply|position|request|wait --state-dir DIR [options]" >&2; exit 2; }
+usage() { echo "usage: ${0##*/} init|worker|render|publish|apply|position|accept|request|wait --state-dir DIR [options]" >&2; exit 2; }
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --state-dir) [ "$#" -ge 2 ] || usage; STATE_DIR=$2; shift ;;
@@ -29,6 +30,7 @@ while [ "$#" -gt 0 ]; do
     --query) [ "$#" -ge 2 ] || usage; QUERY=$2; shift ;;
     --tick) TICK=1 ;;
     --start) START=1 ;;
+    --fork) FORK=1 ;;
     --rows) [ "$#" -ge 2 ] || usage; ROWS=$2; shift ;;
     # Last in fzf bindings, where {6} expands to nothing without a current row.
     --selected-id) SELECTED_ID=${2:-}; [ "$#" -lt 2 ] || shift ;;
@@ -54,6 +56,20 @@ request_number() {
   { IFS= read -r n < "$STATE_DIR/worker-request"; } 2>/dev/null || true
   case "$n" in ''|*[!0-9]*) n=0;; esac
   printf '%s\n' "$n"
+}
+
+# apply leaves "n<TAB>id" in position: the row `load` should move the cursor to.
+# fzf swaps a reloaded list in before it runs `load`, and can handle a key (or an
+# earlier reload's `load`) in between.
+read_position() {
+  n='' wanted=''
+  { IFS=$'\t' read -r n wanted < "$STATE_DIR/position"; } 2>/dev/null || [ -n "$n" ]
+}
+# Whether the list on screen is the reloaded one, with the cursor not yet moved.
+awaiting_position() {
+  [ "$SELECTED_ID" != "$wanted" ] &&
+    awk -F '\t' -v n="${FZF_POS:-0}" -v total="${FZF_MATCH_COUNT:-0}" -v id="$SELECTED_ID" \
+      'NR == n { row = $6 } END { exit !(NR == total && (id == "" || id == row)) }' "$STATE_DIR/rows-applied"
 }
 
 render_rows() {
@@ -114,13 +130,37 @@ case "$MODE" in
     ;;
   apply)
     mv -f "$ROWS" "$STATE_DIR/rows-applied"
+    rm -f "$STATE_DIR/position"
     if [ -n "$SELECTED_ID" ]; then
-      id=$SELECTED_ID awk -F '\t' '$6 == ENVIRON["id"] { printf "pos(%d)", NR; exit }' "$STATE_DIR/rows-applied" > "$STATE_DIR/position"
+      id=$SELECTED_ID awk -F '\t' '$6 == ENVIRON["id"] { printf "%d\t%s", NR, $6; exit }' "$STATE_DIR/rows-applied" > "$STATE_DIR/position"
     fi
     cat "$STATE_DIR/rows-applied"
     ;;
   position)
-    if [ -f "$STATE_DIR/position" ]; then cat "$STATE_DIR/position"; rm -f "$STATE_DIR/position"; fi
+    read_position || exit 0
+    if awaiting_position; then
+      printf 'pos(%d)' "$n"
+    elif [ "$SELECTED_ID" != "$wanted" ] ||
+      [ "$(awk -F '\t' -v n="$n" 'NR == n { print $6 }' "$STATE_DIR/rows-applied")" != "$wanted" ] ||
+      [ "${FZF_POS:-0}" != "$n" ]; then
+      # Still the old list; its successor needs the position.
+      exit 0
+    fi
+    rm -f "$STATE_DIR/position"
+    ;;
+  # The list can also be swapped while this runs, so name the accepted row
+  # instead of leaving it to whatever is under the cursor afterwards.
+  accept)
+    target=$SELECTED_ID
+    if read_position && awaiting_position; then target=$wanted; fi
+    case "$target" in
+      hdr:*) target=hdr: ;;
+      notice:*) target=notice: ;;
+      *) [[ "$target" =~ ^ses_[A-Za-z0-9]+$ ]] || target='' ;;
+    esac
+    key=''
+    [ "$FORK" = 0 ] || key=ctrl-f
+    printf 'print(%s)+print(%s)+accept' "$key" "$target"
     ;;
   request)
     current=$(request_number)

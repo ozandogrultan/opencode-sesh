@@ -515,6 +515,106 @@ exec {shlex.quote(self.env["SESH_SQLITE"])} "$@"
         self.until(lambda: self.actions())
         self.assertEqual(self.actions()[0]["args"], ["--session", "ses_beta"])
 
+    def test_double_click_resumes_the_clicked_session(self):
+        self.start()
+        self.settle(1)
+        # fzf gives double-click the Enter binding. Alpha is on line 5.
+        click = b"\x1b[<0;12;5M\x1b[<0;12;5m"
+        self.key(click)
+        self.settle(0.1)
+        self.key(click)
+        self.until(lambda: self.actions(), timeout=8)
+        self.assertEqual(self.actions()[0]["args"], ["--session", "ses_alpha"])
+
+    def test_accept_before_load_takes_the_selected_session(self):
+        # fzf can handle a key after it swaps in a reloaded list and before
+        # `load` moves the cursor. Without the load binding that window stays open.
+        self.add_session("beta2", 5)
+        self.start(fzf_args=["--bind", "load:execute-silent(:)"])
+        for key, fork in ((b"\r", False), (b"\x06", True)):
+            # Filtering out the row above leaves beta2 under the cursor.
+            loads = len(self.contents("loads").splitlines())
+            self.key(b"b")
+            self.until(lambda: len(self.contents("loads").splitlines()) > loads)
+            self.assertEqual(self.contents("loads").splitlines()[-1], "ses_beta2")
+            self.key(key)
+            resumed = "ses_forked" if fork else "ses_beta"
+            self.until(
+                lambda: (
+                    self.actions()
+                    and self.actions()[-1]["args"] == ["--session", resumed]
+                )
+            )
+            if fork:
+                self.assertIn("sessionID=ses_beta", self.actions()[-2]["args"])
+                break
+            # The reopened picker, back on the unfiltered list.
+            self.until(lambda: len(self.contents("invocations").splitlines()) == 2)
+            self.settle(1)
+            self.key(b"\x15")
+            self.settle(1)
+            self.key(b"\x0e\x0e")
+            self.until(lambda: self.contents("focus").strip() == "ses_beta")
+
+    def test_list_swapped_while_accepting_keeps_the_chosen_session(self):
+        self.add_session("beta2", 5)
+        applying, release = self.root / "applying", self.root / "release"
+        # Holds the reload for "b" until Enter has read the old list.
+        awk = self.root / "bin/awk"
+        awk.write_text(f"""#!/bin/sh
+case "$*" in *ENVIRON*)
+    : > {shlex.quote(str(applying))}
+    while [ ! -f {shlex.quote(str(release))} ]; do sleep 0.02; done;;
+esac
+exec {shlex.quote(shutil.which("awk"))} "$@"
+""")
+        awk.chmod(0o700)
+        # Then lets fzf swap the new list in while the Enter command runs.
+        shell = self.root / "bin/slow-accept"
+        shell.write_text(f"""#!/bin/sh
+case "$2" in *" accept "*) : > {shlex.quote(str(release))}; sleep 1;; esac
+exec /bin/bash "$@"
+""")
+        shell.chmod(0o700)
+        self.env["SHELL"] = str(shell)
+        self.start()
+        self.key(b"b")
+        self.until(applying.exists)
+        self.key(b"\r")
+        self.until(lambda: self.actions())
+        self.assertTrue(release.exists(), "the reload was never released")
+        self.assertEqual(self.actions()[0]["args"], ["--session", "ses_beta"])
+
+    def test_position_waits_for_the_list_it_was_computed_for(self):
+        state = self.root / "state"
+        state.mkdir()
+        row = "unknown\tses_{0}\tunknown\t{0}\t/\tses_{0}\n"
+        (state / "rows-applied").write_text(row.format("beta") + row.format("beta2"))
+
+        def position(cursor, selected, count=2):
+            return subprocess.run(
+                [
+                    str(ROOT / "bin/sesh-refresh-worker.sh"),
+                    "position",
+                    "--state-dir",
+                    str(state),
+                    "--selected-id",
+                    selected,
+                ],
+                env=dict(self.env, FZF_POS=str(cursor), FZF_MATCH_COUNT=str(count)),
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+
+        (state / "position").write_text("1\tses_beta")
+        # An earlier reload's load: beta is still second in the list on screen.
+        self.assertEqual(position(2, "ses_beta"), "")
+        # The user moved down in that longer list.
+        self.assertEqual(position(2, "ses_beta2", count=3), "")
+        self.assertEqual(position(2, "ses_beta2"), "pos(1)")
+        self.assertFalse((state / "position").exists())
+
     @unittest.skipUnless(shutil.which("dash"), "needs dash")
     def test_list_reloads_with_dash_and_awkward_paths(self):
         tmp = self.root / "tmp d'é (1) +2"

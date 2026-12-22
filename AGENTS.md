@@ -174,9 +174,10 @@ when opencode exits, the picker reopens with the query preserved.
   raw string.
 - fzf: stock only (`transform:`, `every():`). `{q}` in binds is
   shell-quoted by fzf — don't add quoting. Ctrl-G is bind-only (stays open);
-  Ctrl-F is `--expect` (accepts with fork). A `transform-header` inside a chained
-  action must come **before** `reload`/`reload-sync`: placed after, fzf silently
-  publishes an empty list.
+  Enter (also used for double-click) and Ctrl-F are `transform:` binds that
+  `print()` the key and chosen id before `accept`. A `transform-header` inside a
+  chained action must come **before** `reload`/`reload-sync`: placed after, fzf
+  silently publishes an empty list.
 - Destructive actions confirm. `sesh-delete.sh` prompts on a TTY and refuses
   without `--yes` when stdin is not one; the TUI arms on the first Option-D and
   commits on the second, `y`, or Enter.
@@ -351,6 +352,10 @@ clear a dialog (`forkEntry` checks `alive`).
   `--selected-id {6}` last, and out of `start` and of reloads without a current
   row. fzf runs commands with the user's `$SHELL`, so quote with `shell_quote`,
   not `printf %q`. `tests/picker.py` covers this.
+- **The row under the cursor is not the choice.** fzf swaps a reloaded list in
+  before `load` moves the cursor, and can swap it while a bind's command runs.
+  `position` and `accept` check which list is showing, and `accept` names the
+  session; `--expect` keys bypass this, so never add one.
 - **Previews start at the match; they do not scroll to it.** With free text in
   the query, both previews begin at the newest message containing it, at most
   three lines before its last occurrence, then continue with older messages
