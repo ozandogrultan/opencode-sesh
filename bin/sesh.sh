@@ -120,7 +120,12 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' HUP INT TERM
 
+# Reloads are tracked one at a time (track-current), never with --track: fzf
+# ignores typing until a tracked reload finds the selected row again.
+publish_args="--state-dir $q_state --query {q} --selected-id {6}"
 cache_cmd="$q_worker render --state-dir $q_state --query {q} --selected-id {6}"
+# No row is selected yet, and fzf expands {6} to nothing at start.
+start_cmd="$q_worker render --start --state-dir $q_state --query {q}"
 # fzf's --header is the only place a persistent scope/status line can live
 # without becoming a selectable row, so it is refreshed by transform-header on
 # start, on the 3s poll and after either action that can change it. Order
@@ -139,17 +144,19 @@ while :; do
   header_line=$("$SCRIPT_DIR/sesh-list.sh" --header --state-dir "$state_dir" 2>/dev/null || true)
   selection=''
   set +e
-  selection=$(FZF_DEFAULT_COMMAND='printf ""' FZF_DEFAULT_OPTS='' FZF_DEFAULT_OPTS_FILE='' "$SESH_FZF" --print-query --expect=ctrl-f --query="$query" --ansi --delimiter=$'\t' --with-nth=4 --track --id-nth=6 --disabled --layout=reverse --info=hidden --prompt='❯ ' \
+  selection=$(FZF_DEFAULT_COMMAND='printf ""' FZF_DEFAULT_OPTS='' FZF_DEFAULT_OPTS_FILE='' "$SESH_FZF" --print-query --expect=ctrl-f --query="$query" --ansi --delimiter=$'\t' --with-nth=4 --id-nth=6 --disabled --layout=reverse --info=hidden --prompt='❯ ' \
     --preview="$preview_cmd" --preview-window='right,50%,wrap,hidden' \
     --header-first --header="$header_line" \
     --bind='ctrl-p:toggle-preview' \
     --bind="$help_bind" \
-    --bind="ctrl-x:execute($delete_cmd)+transform-header($header_cmd)+reload($cache_cmd)" \
-    --bind="ctrl-g:execute($toggle_cmd)+transform-header($header_cmd)+reload($cache_cmd)" \
-    --bind="ctrl-s:execute-silent($pin_session_cmd)+reload($cache_cmd)" \
-    --bind="ctrl-d:execute-silent($pin_directory_cmd)+reload($cache_cmd)" \
-    --bind="change:reload:$cache_cmd" \
-    --bind="start,every(3):transform-header($header_cmd)+reload-sync:$cache_cmd")
+    --bind="ctrl-x:track-current+execute($delete_cmd)+transform-header($header_cmd)+reload-sync($cache_cmd)" \
+    --bind="ctrl-g:track-current+execute($toggle_cmd)+transform-header($header_cmd)+reload-sync($cache_cmd)" \
+    --bind="ctrl-s:track-current+execute-silent($pin_session_cmd)+reload-sync($cache_cmd)" \
+    --bind="ctrl-d:track-current+execute-silent($pin_directory_cmd)+reload-sync($cache_cmd)" \
+    --bind="change:bg-cancel+bg-transform:$q_worker publish $publish_args" \
+    --bind="load:transform:$q_worker position --state-dir $q_state" \
+    --bind="start:transform-header($header_cmd)+reload-sync:$start_cmd" \
+    --bind="every(3):bg-transform-header($header_cmd)+bg-transform:$q_worker publish --tick $publish_args")
 status=$?
 set -e
 case "$status" in 0) ;; 1|130) exit 0;; *) echo "sesh: picker failed ($status)" >&2; exit "$status";; esac

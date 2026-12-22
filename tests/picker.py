@@ -125,15 +125,17 @@ if sys.argv[1:3] == ['session', 'delete']:
         path = self.root / name
         return path.read_text() if path.exists() else ""
 
-    def start(self, *args, ready=b"auth beta", selection_steps=b"\x0e\x0e"):
+    def start(
+        self, *args, ready=b"auth beta", selection_steps=b"\x0e\x0e", fzf_args=()
+    ):
         self.assertTrue(FZF, "fzf >= 0.73.0 is required (or set SESH_TEST_FZF)")
         # Instrument only observation events; production keys/reloads stay intact.
         wrapper = self.root / "bin/fzf"
         wrapper.write_text(f"""#!/bin/bash
 if [ "${{1:-}}" != --version ]; then
   printf '%s\\n' "$*" >> {shlex.quote(str(self.root / "invocations"))}
-  exec {shlex.quote(FZF)} "$@" \\
-    --bind {shlex.quote("load:execute-silent(printf '%s\\n' {6} >> " + shlex.quote(str(self.root / "loads")) + ")")} \\
+  exec {shlex.quote(FZF)} "$@" {shlex.join(fzf_args)} \\
+    --bind {shlex.quote("load:+execute-silent(printf '%s\\n' {6} >> " + shlex.quote(str(self.root / "loads")) + ")")} \\
     --bind {shlex.quote("focus:execute-silent(printf '%s\\n' {6} > " + shlex.quote(str(self.root / "focus")) + ")")}
 fi
 exec {shlex.quote(FZF)} "$@"
@@ -356,6 +358,67 @@ exec {shlex.quote(self.env["SESH_SQLITE"])} "$@"
             self.key(key)
             self.settle()
         self.until(lambda: b"later 259" in self.screen)
+
+    def test_sessions_appear_without_waiting_for_a_tick(self):
+        began = time.monotonic()
+        self.start(selection_steps=None)
+        self.assertLess(time.monotonic() - began, 2.5)
+
+    def test_typing_during_reloads_loses_no_keys(self):
+        log = self.root / "query"
+        # Slow renders make every reload overlap the next key.
+        slow_jq = self.root / "bin/slow-jq"
+        slow_jq.write_text(
+            f'#!/bin/sh\nsleep 0.05\nexec {shlex.quote(self.env["SESH_JQ"])} "$@"\n'
+        )
+        slow_jq.chmod(0o700)
+        self.env["SESH_JQ"] = str(slow_jq)
+        self.start(
+            fzf_args=["--bind", f"ctrl-t:execute-silent(printf %s {{q}} > {log})"]
+        )
+        self.settle(4)  # past a tick, which leaves the current row tracked
+        for word in ("alphabet", "betamax", "authentic"):
+            for key in word:
+                self.key(key.encode())
+                self.settle(0.11)
+            self.settle(1)
+            self.key(b"\x14")
+            self.until(lambda: self.contents("query") == word, timeout=3)
+            self.key(b"\x15")
+            self.settle(1)
+
+    def test_typing_keeps_the_selected_session(self):
+        self.add_session("beta2", 5)
+        self.start()
+        # Filters out the row above, so the selection moves up a line.
+        for key in b"beta":
+            self.key(bytes([key]))
+            self.settle(0.15)
+        self.settle(1)
+        self.key(b"\r")
+        self.until(lambda: self.actions())
+        self.assertEqual(self.actions()[0]["args"], ["--session", "ses_beta"])
+
+    def test_enter_right_after_typing_resumes_the_selected_session(self):
+        self.add_session("beta2", 5)
+        self.start()
+        self.key(b"b")
+        self.settle(0.1)
+        self.key(b"\r")
+        self.until(lambda: self.actions())
+        self.assertEqual(self.actions()[0]["args"], ["--session", "ses_beta"])
+
+    @unittest.skipUnless(shutil.which("dash"), "needs dash")
+    def test_list_reloads_with_dash_and_awkward_paths(self):
+        tmp = self.root / "tmp d'é (1) +2"
+        tmp.mkdir()
+        self.env.update(TMPDIR=str(tmp), SHELL=shutil.which("dash"), LC_ALL="C")
+        self.start()
+        self.key(b"b")
+        self.settle(1.5)
+        self.key(b"\r")
+        self.until(lambda: self.actions())
+        self.assertEqual(self.actions()[0]["args"], ["--session", "ses_beta"])
 
     def test_ctrl_f_accepts_as_fork(self):
         self.start("--query", "auth", "--print")

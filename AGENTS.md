@@ -331,6 +331,17 @@ clear a dialog (`forkEntry` checks `alive`).
   selection without recentering it.
   Option-P previews in a full-size overlay over the picker; Esc first closes the
   preview, then the picker on the next press.
+- **Terminal reloads must not block typing.** fzf ignores keys from the start of
+  a tracked reload until it finds the selected row again. So never pass
+  `--track`: `publish` renders in the background (`bg-transform`) and only then
+  prints a `reload-sync` of finished rows. For a new query it is untracked, and
+  `apply`/`position` put the cursor back on the selected row; ticks and actions
+  use `track-current`, and ticks wait for a pause in typing and skip unchanged
+  rows. With an empty list, `track-current` turns on global tracking for good,
+  and `{6}` expands to nothing or keeps the command from running: keep
+  `--selected-id {6}` last, and out of `start` and of reloads without a current
+  row. fzf runs commands with the user's `$SHELL`, so quote with `shell_quote`,
+  not `printf %q`. `tests/picker.py` covers this.
 - **Previews start at the match; they do not scroll to it.** With free text in
   the query, both previews begin at the newest message containing it, at most
   three lines before its last occurrence, then continue with older messages

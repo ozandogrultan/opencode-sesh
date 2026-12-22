@@ -16,15 +16,22 @@ LIMIT=60
 TARGET=''
 TIMEOUT=12
 SELECTED_ID=''
+TICK=0
+START=0
+ROWS=''
 
-usage() { echo "usage: ${0##*/} init|worker|render|request|wait --state-dir DIR [options]" >&2; exit 2; }
+usage() { echo "usage: ${0##*/} init|worker|render|publish|apply|position|request|wait --state-dir DIR [options]" >&2; exit 2; }
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --state-dir) [ "$#" -ge 2 ] || usage; STATE_DIR=$2; shift ;;
     --scope) [ "$#" -ge 2 ] || usage; SCOPE=$2; shift ;;
     --limit) [ "$#" -ge 2 ] || usage; LIMIT=$2; shift ;;
     --query) [ "$#" -ge 2 ] || usage; QUERY=$2; shift ;;
-    --selected-id) [ "$#" -ge 2 ] || usage; SELECTED_ID=$2; shift ;;
+    --tick) TICK=1 ;;
+    --start) START=1 ;;
+    --rows) [ "$#" -ge 2 ] || usage; ROWS=$2; shift ;;
+    # Last in fzf bindings, where {6} expands to nothing without a current row.
+    --selected-id) SELECTED_ID=${2:-}; [ "$#" -lt 2 ] || shift ;;
     --target) [ "$#" -ge 2 ] || usage; TARGET=$2; shift ;;
     --timeout) [ "$#" -ge 2 ] || usage; TIMEOUT=$2; shift ;;
     *) usage ;;
@@ -40,11 +47,21 @@ atomic_text() {
   printf '%s\n' "$contents" > "$tmp"
   mv -f "$tmp" "$dest"
 }
+# fzf runs commands with the user's $SHELL; printf %q is bash-specific.
+shell_quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\"'\"'/g")"; }
 request_number() {
   local n=0
   { IFS= read -r n < "$STATE_DIR/worker-request"; } 2>/dev/null || true
   case "$n" in ''|*[!0-9]*) n=0;; esac
   printf '%s\n' "$n"
+}
+
+render_rows() {
+  "$LIST" --state-dir "$STATE_DIR" --query "${QUERY:-}" --selected-id "$SELECTED_ID"
+  # An empty, first snapshot should not look like a broken picker.
+  if [ ! -f "$STATE_DIR/status" ] && [ -f "$STATE_DIR/worker.pid" ]; then
+    printf '\t\tunknown\tLoading sessions…\t\tnotice:loading\n'
+  fi
 }
 
 case "$MODE" in
@@ -57,11 +74,53 @@ case "$MODE" in
     atomic_text "$STATE_DIR/worker-complete" 0
     ;;
   render)
-    "$LIST" --state-dir "$STATE_DIR" --query "${QUERY:-}" --selected-id "$SELECTED_ID"
-    # An empty, first snapshot should not look like a broken picker.
-    if [ ! -f "$STATE_DIR/status" ] && [ -f "$STATE_DIR/worker.pid" ]; then
-      printf '\t\tunknown\tLoading sessions…\t\tnotice:loading\n'
+    # The first scan usually takes a few hundred milliseconds; showing its rows
+    # beats leaving the picker empty until the next tick.
+    if [ "$START" = 1 ]; then
+      for ((i = 0; i < 40; i++)); do
+        [ ! -f "$STATE_DIR/status" ] || break
+        sleep 0.05
+      done
     fi
+    rm -f "$STATE_DIR/position"
+    render_rows | tee "$STATE_DIR/rows-applied"
+    ;;
+  # Render in the background, then print the fzf actions that show the result.
+  # fzf drops keys while a tracked reload is in flight, so reloads for a new
+  # query are untracked and restore the cursor themselves. Ticks are tracked,
+  # but wait for a pause in typing and skip rows already on screen.
+  publish)
+    now=$(date +%s)
+    if [ "$TICK" = 1 ]; then
+      typed=$(cat "$STATE_DIR/typed" 2>/dev/null || printf 0)
+      [ "$((now - ${typed:-0}))" -ge 2 ] || exit 0
+      # Superseded renders are never shown.
+      find "$STATE_DIR" -name 'rows.*' -mmin +1 -exec rm -f {} + 2>/dev/null || true
+    else
+      atomic_text "$STATE_DIR/typed" "$now"
+    fi
+    rows=$(mktemp "$STATE_DIR/rows.XXXXXX")
+    render_rows > "$rows"
+    if [ "$TICK" = 1 ] && cmp -s "$rows" "$STATE_DIR/rows-applied"; then rm -f "$rows"; exit 0; fi
+    # Without a current row, track-current would turn on global tracking, which
+    # untrack-current cannot undo, and fzf would skip a command that uses {6}.
+    track='untrack-current' position=''
+    if [ -n "$SELECTED_ID" ]; then
+      if [ "$TICK" = 1 ]; then track='track-current'; else position=' --selected-id {6}'; fi
+    fi
+    # fzf expands {6} when it reloads, so a cursor moved meanwhile is kept.
+    printf '%s+reload-sync:%s apply --state-dir %s --rows %s%s' "$track" "$(shell_quote "$SCRIPT_DIR/${0##*/}")" \
+      "$(shell_quote "$STATE_DIR")" "$(shell_quote "$rows")" "$position"
+    ;;
+  apply)
+    mv -f "$ROWS" "$STATE_DIR/rows-applied"
+    if [ -n "$SELECTED_ID" ]; then
+      id=$SELECTED_ID awk -F '\t' '$6 == ENVIRON["id"] { printf "pos(%d)", NR; exit }' "$STATE_DIR/rows-applied" > "$STATE_DIR/position"
+    fi
+    cat "$STATE_DIR/rows-applied"
+    ;;
+  position)
+    if [ -f "$STATE_DIR/position" ]; then cat "$STATE_DIR/position"; rm -f "$STATE_DIR/position"; fi
     ;;
   request)
     current=$(request_number)
