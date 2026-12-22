@@ -440,6 +440,7 @@ any shell, including outside opencode.
 - [ghost](https://github.com/ozandogrultan/opencode-ghost) — suggests your next prompt as ghost text in the empty composer.
 - [quill](https://github.com/ozandogrultan/opencode-quill) — local word completion and next-word prediction as you type.
 - [ember](https://github.com/ozandogrultan/opencode-ember) — prices a cold prompt-cache rewrite before you send.
+- [cue](https://github.com/ozandogrultan/opencode-cue) — argument hints for slash commands, as you type.
 
 ## Contributing
 
