@@ -588,6 +588,24 @@ await check("picker archive removes the row only once the server confirms", () =
   assert.ok(!frame.includes("Beta title") && frame.includes("Alpha title"), frame)
 }))
 
+await check("short terminals repeat toasts in the picker footer", async () => {
+  for (const [height, repeated] of [[24, true], [40, false]]) {
+    const harness = await createHarness({ width: 80, height, sessions: few, source })
+    try {
+      await harness.show(await harness.command("sesh"), 78)
+      await chooseFromMenu(harness, "Beta title", "Archive")
+      const message = "Archived. To restore: sesh --archived, then Ctrl-O"
+      assert.equal(harness.toasts.at(-1).message, message)
+      const frame = harness.setup.captureCharFrame()
+      assert.equal(frame.includes(message), repeated, frame)
+      assert.equal(frame.includes("esc close"), !repeated, frame)
+      harness.press("alt+d")
+      await harness.setup.flush()
+      assert.ok(harness.setup.captureCharFrame().includes("y confirm"), "a delete prompt wins over the message")
+    } finally { harness.close() }
+  }
+})
+
 for (const list of ["sidebar", "home"]) {
   await check(`${list} menu archives and renames`, async () => {
     const harness = await createHarness({ width: 80, height: 24, sessions: few, source })
@@ -1108,7 +1126,9 @@ for (const view of ["home", "sidebar", "picker"]) {
       const message = harness.toasts.at(-1)?.message ?? ""
       assert.match(message, /^Deleted "Session number 0.*", but could not refresh the list: list timeout$/, message)
       assert.ok(!harness.toasts.some((toast) => /Could not delete/.test(toast.message)))
-      assert.ok(!harness.setup.captureCharFrame().includes("Session number 0 "), "the deleted row is gone")
+      // The picker footer repeats the toast, which names the session.
+      const rows = harness.setup.captureCharFrame().split("\n").filter((line) => !line.includes('Deleted "'))
+      assert.ok(!rows.some((line) => line.includes("Session number 0 ")), "the deleted row is gone")
       if (view !== "picker") assert.deepEqual(harness.forgotten, [sessions[0].id], "the poll is told to suppress the deleted row")
     } finally { harness.close() }
   })

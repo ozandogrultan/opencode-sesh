@@ -255,7 +255,8 @@ when opencode exits, the picker reopens with the query preserved.
   newest N" when truncated, active scope/filters) takes a row only while it has
   text. Below `PICKER_TALL` (28) rows the footer is one line and directory
   headings lose their blank line (`groupLines`); below 20 rows the decorative
-  gaps collapse too, and the dialog takes 85% of the terminal.
+  gaps collapse too, and the dialog takes 85% of the terminal. Below `PICKER_TALL`
+  the dialog covers the host's toasts, so the footer repeats each one for 5 seconds.
 - **Picker:** a custom dialog (not `DialogSelect`) grouped by
   project/directory, recency-ordered, resume via
   `api.route.navigate("session", …)`. `option+o` and the command palette open it;

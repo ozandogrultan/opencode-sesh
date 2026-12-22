@@ -1867,6 +1867,7 @@ const PICKER_HINT_ONE_LINE = [
   "↑↓ move · enter open · esc close",
 ]
 const PICKER_TALL = 28
+type Toast = Parameters<TuiPluginApi["ui"]["toast"]>[0]
 
 const PICKER_PLACEHOLDERS = [
   "Search title, transcript · dir: title: is:pinned after: before:",
@@ -3191,6 +3192,13 @@ const tui: TuiPlugin = async (api) => {
   let pickerState: PickerFilters = {
     query: "", waitingOnly: false, pinnedOnly: false,
   }
+  // On short terminals the open picker covers the host's toasts, so it shows them too.
+  let showInPicker: ((toast: Toast) => void) | undefined
+  const hostToast = api.ui.toast
+  api.ui.toast = (toast) => {
+    hostToast(toast)
+    showInPicker?.(toast)
+  }
   let pinVersion = 0
   const refreshPins = () => {
     const version = pinVersion
@@ -3367,6 +3375,15 @@ const tui: TuiPlugin = async (api) => {
     // content height and offset it up by the same amount to keep it centred.
     const dialogWidth = () => Math.min(116, tracked.size().width - 2)
     const hintLines = createMemo(() => pickerHintLines(dialogWidth() - 8, termHeight()))
+    const [notice, setNotice] = createSignal<Toast>()
+    let noticeTimer: ReturnType<typeof setTimeout> | undefined
+    const showNotice = (toast: Toast) => {
+      if (noticeTimer) clearTimeout(noticeTimer)
+      setNotice(toast)
+      noticeTimer = setTimeout(() => setNotice(undefined), 5000)
+    }
+    showInPicker = showNotice
+    const footerNotice = () => (termHeight() < PICKER_TALL ? notice() : undefined)
     const compactFilters = () => dialogWidth() - 8 < 40
     const chromeGap = () => (termHeight() < 20 ? 0 : 1)
     // Short terminals drop the blank line above each directory heading.
@@ -3771,6 +3788,8 @@ const tui: TuiPlugin = async (api) => {
     const cleanup = () => {
       if (!alive) return
       alive = false
+      if (showInPicker === showNotice) showInPicker = undefined
+      if (noticeTimer) clearTimeout(noticeTimer)
       tracked.dispose()
       menu.close()
       if (confirmTimer) clearTimeout(confirmTimer)
@@ -4029,9 +4048,20 @@ const tui: TuiPlugin = async (api) => {
               when={pendingDelete()}
               fallback={
                 <Show when={!menuState()}>
-                  <For each={hintLines()}>
-                    {(line) => <text wrapMode="none" style={{ fg: api.theme.current.textMuted }}>{line}</text>}
-                  </For>
+                  <Show
+                    when={footerNotice()}
+                    fallback={
+                      <For each={hintLines()}>
+                        {(line) => <text wrapMode="none" style={{ fg: api.theme.current.textMuted }}>{line}</text>}
+                      </For>
+                    }
+                  >
+                    {(toast: Accessor<Toast>) => (
+                      <text wrapMode="none" style={{ fg: toast().variant === "error" ? api.theme.current.error : api.theme.current.text }}>
+                        {truncateCells(toast().message, dialogWidth() - 8)}
+                      </text>
+                    )}
+                  </Show>
                 </Show>
               }
             >
