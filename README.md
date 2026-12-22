@@ -169,6 +169,20 @@ Pinned sessions and directories, sessions waiting on you, subagent child session
 sessions are never selected. Without `--dry-run`, a TTY run
 confirms first and a non-TTY run needs `--yes`.
 
+`sesh search QUERY` prints matching sessions without opening the picker, newest
+first, using the same index and [filters](#search-filters). It does not need
+`fzf`. `--json` emits an array of `id`, `title`, `directory`, `updated`
+(milliseconds), `archived`, `pinned` and `excerpt` (the newest matching text, or
+`null` for filter-only queries and when the text spans several parts of a
+transcript or is only in the title). `--limit N` caps the results, `--cwd` and
+`--archived` work as in the picker. No match prints `[]` and succeeds; errors,
+including an incomplete transcript index, go to stderr with a nonzero exit and
+nothing on stdout. Quote filters that contain spaces for your shell:
+
+```bash
+sesh search 'dir:"My Project" after:7d deploy' --json | jq -r '.[].id'
+```
+
 `sesh costs [--days N] [--json]` sums assistant-message cost per project, with a
 recent window beside the lifetime total, so a day's work reads as a
 per-project record. Earlier history tables are included when present in the

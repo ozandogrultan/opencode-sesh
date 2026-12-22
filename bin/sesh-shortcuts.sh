@@ -32,5 +32,7 @@ Flags: --cwd (current directory only), --limit N (default: all),
        --query TEXT (initial search), --check (check dependencies),
        --needs-input [--json] (list sessions waiting on you)
 
+From a shell or script: sesh search QUERY [--json]
+
 --print still opens the picker; select a session with Enter or Ctrl-F.
 HELP

@@ -26,6 +26,10 @@ case ${1:-} in
     shift
     exec bash "$SCRIPT_DIR/sesh-prune.sh" "$@"
     ;;
+  search)
+    shift
+    exec bash "$SCRIPT_DIR/sesh-search.sh" "$@"
+    ;;
   costs)
     shift
     exec bash "$SCRIPT_DIR/sesh-costs.sh" "$@"

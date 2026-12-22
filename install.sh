@@ -256,8 +256,10 @@ for path in \
   bin/sesh-preview.sh \
   bin/sesh-costs.sh \
   bin/sesh-delete.sh \
+  bin/sesh-pins.sh \
   bin/sesh-prune.sh \
   bin/sesh-refresh-worker.sh \
+  bin/sesh-search.sh \
   bin/sesh-waiting.sh \
   bin/sesh-shortcuts.sh \
   plugins/sesh-list.ts \

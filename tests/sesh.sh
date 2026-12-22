@@ -152,6 +152,89 @@ for op_filter in dir: title: is:pinned after: before:; do grep -Fq "  $op_filter
 [ "$(op_ids 'dir:beta after:2023-02-31')" = 'ses_opb' ]
 [ -z "$(op_ids 'dir:project after:2023-02-31')" ]
 [ "$(op_ids 'console.log("x")')" = 'ses_opb' ]
+# sesh search finds the same sessions, without fzf.
+search() { SESH_FZF=/nonexistent SESH_DB="$op_db" SESH_CACHE_DIR="$op_cache" "$PACKAGE_DIR/bin/sesh" search "$@"; }
+for op_query in widget 'deploy guide' 'dir:beta' 'title:deploy dir:beta notes' 'after:2023-11-14' 'before:1m' 'dir:project after:2023-02-31' 'console.log("x")' 'widget guide' "it's; DROP TABLE session_v2; --" '\' '%' 'é🙂'; do
+  search_ids=$(search --json -- "$op_query" | "$SESH_JQ" -r '[.[].id] | sort | join(" ")')
+  [ "$search_ids" = "$(op_ids "$op_query")" ] || { echo "sesh search differs from the picker for: $op_query ($search_ids)" >&2; exit 1; }
+done
+[ "$(search --json dir:project --limit 1 | "$SESH_JQ" -c 'map([.id, .title, .directory, .updated, .archived, .pinned, .excerpt])')" = '[["ses_opa","Widget Notes","/work/Alpha Project",1700006400000,false,false,null]]' ]
+[ "$(search deploy guide --json | "$SESH_JQ" -c 'map(.excerpt)')" = '["deploy guide for widget"]' ]
+[ "$(search --json 'no such text')" = '[]' ]
+search 'no such text' | grep -Fq 'No sessions match "no such text".'
+search widget | grep -Eq '^ses_opa  Widget Notes  /work/Alpha Project · [0-9]+d ago$'
+for search_args in '' '--limit x widget' '--bogus'; do
+  # shellcheck disable=SC2086
+  if search $search_args > "$fixture/search.out" 2>/dev/null; then echo "sesh search accepted: $search_args" >&2; exit 1; fi
+  [ ! -s "$fixture/search.out" ]
+done
+if SESH_DB="$fixture/none.db" "$PACKAGE_DIR/bin/sesh" search --json x > "$fixture/search.out" 2> "$fixture/search.err"; then exit 1; fi
+[ ! -s "$fixture/search.out" ]
+[ -s "$fixture/search.err" ]
+# Control characters in the query never reach the terminal.
+[ "$(search $'no\033[31msuch\ttext')" = 'No sessions match "no [31msuch text".' ]
+# Pins are reported but do not reorder results.
+printf '{"sessions":["ses_opc"],"directories":[]}\n' > "$fixture/search-pins.json"
+[ "$(SESH_PINS_FILE="$fixture/search-pins.json" search --json widget | "$SESH_JQ" -c 'map([.id, .pinned])')" = '[["ses_opa",false],["ses_opc",true]]' ]
+[ "$(SESH_PINS_FILE="$fixture/search-pins.json" search --json is:pinned | "$SESH_JQ" -c 'map(.id)')" = '["ses_opc"]' ]
+SESH_PINS_FILE="$fixture/search-pins.json" search is:pinned | grep -Fq 'ses_opc  ★ Other'
+# Any failure exits nonzero with nothing on stdout, and leaves no state behind.
+search_db="$fixture/search.db"; search_tmp="$fixture/search-tmp"; search_cwd="$fixture/search cwd"
+mkdir "$search_tmp" "$search_cwd"
+search_cwd=$(cd "$search_cwd" && pwd)
+cp "$op_db" "$search_db"
+sqlite3 "$search_db" "INSERT INTO session_v2 (id, directory, title, time_created, time_updated, parent_id) VALUES ('ses_here', '$search_cwd', 'Widget here', 1, 1, '');"
+try_search() { TMPDIR="$search_tmp" SESH_DB="$search_db" SESH_CACHE_DIR="$fixture/search-cache" bash "$PACKAGE_DIR/bin/sesh" search "$@"; }
+[ "$(cd "$search_cwd" && try_search --json --cwd widget | "$SESH_JQ" -c 'map(.id)')" = '["ses_here"]' ]
+search_fails() {
+  local label=$1; shift
+  if "$@" > "$fixture/search.out" 2> "$fixture/search.err"; then echo "sesh search succeeded: $label" >&2; exit 1; fi
+  [ ! -s "$fixture/search.out" ] && [ -s "$fixture/search.err" ] || { echo "sesh search output: $label" >&2; exit 1; }
+  [ -z "$(ls -A "$search_tmp")" ] || { echo "sesh search left its state: $label" >&2; exit 1; }
+}
+SESH_JQ=/nonexistent search_fails 'missing jq' try_search --json widget
+SESH_SQLITE=/nonexistent search_fails 'missing sqlite3' try_search --json widget
+cat > "$fixture/locked-search" <<LOCKED
+#!/bin/bash
+code=0
+TMPDIR="$search_tmp" SESH_DB="$search_db" SESH_CACHE_DIR="$fixture/search-cache" bash "$PACKAGE_DIR/bin/sesh" search --json widget > "$fixture/search.out" 2> "$fixture/search.err" || code=\$?
+echo "\$code" > "$fixture/locked-code"
+LOCKED
+chmod +x "$fixture/locked-search"
+sqlite3 "$search_db" 'BEGIN EXCLUSIVE;' ".shell '$fixture/locked-search'"
+[ "$(cat "$fixture/locked-code")" = 1 ]
+[ ! -s "$fixture/search.out" ]
+grep -Fq 'database query failed' "$fixture/search.err"
+# Malformed messages are skipped; a failed transcript read is an error.
+sqlite3 "$search_db" "INSERT INTO session_message VALUES ('msg_bad1', 'ses_here', 'user', 1, 1, 1, '{bad'), ('msg_bad2', 'ses_here', 'assistant', 2, 1, 1, '{bad'),
+  ('msg_bad3', 'ses_here', 'assistant', 3, 1, 1, '{\"content\":[\"bare\",{\"type\":\"text\",\"text\":\"intact reply\"}]}');"
+cat > "$fixture/fail-extract" <<FAILSQL
+#!/bin/bash
+case "\$*" in *json_each*) exit 1;; esac
+exec "$SESH_SQLITE" "\$@"
+FAILSQL
+chmod +x "$fixture/fail-extract"
+SESH_SQLITE="$fixture/fail-extract" search_fails 'partial extraction' try_search --json widget
+grep -Fq 'transcript extraction incomplete' "$fixture/search.err"
+[ "$(try_search --json intact | "$SESH_JQ" -c 'map([.id, .excerpt])')" = '[["ses_here","intact reply"]]' ]
+# An interrupted search removes its state once the running query returns.
+cat > "$fixture/slow-sqlite" <<SLOW
+#!/bin/bash
+touch "$fixture/slow-started"
+for _ in {1..300}; do [ -e "$fixture/slow-go" ] && break; sleep 0.05; done
+exec "$SESH_SQLITE" "\$@"
+SLOW
+chmod +x "$fixture/slow-sqlite"
+TMPDIR="$search_tmp" SESH_SQLITE="$fixture/slow-sqlite" SESH_DB="$search_db" SESH_CACHE_DIR="$fixture/search-cache" bash "$PACKAGE_DIR/bin/sesh-search.sh" --json widget > "$fixture/search.out" 2>/dev/null &
+search_pid=$!
+until [ -e "$fixture/slow-started" ]; do kill -0 "$search_pid"; sleep 0.05; done
+kill -TERM "$search_pid"; touch "$fixture/slow-go"
+search_code=0; wait "$search_pid" || search_code=$?
+[ "$search_code" = 130 ] && [ ! -s "$fixture/search.out" ] && [ -z "$(ls -A "$search_tmp")" ] || { echo "interrupted search: exit $search_code" >&2; exit 1; }
+# The installer refuses a bundle that lacks any script.
+for search_script in "$PACKAGE_DIR"/bin/*; do
+  grep -Fq "  bin/${search_script##*/} \\" "$PACKAGE_DIR/install.sh" || { echo "install.sh does not check ${search_script##*/}" >&2; exit 1; }
+done
 # Every state while typing a date renders, with and without a working rg.
 for op_query in 'dir:beta after:2023-11-14' 'after:7d dir:beta' 'title:"deploy notes" beta' 'console.log("x")'; do
   for ((op_len = 1; op_len <= ${#op_query}; op_len++)); do
@@ -418,6 +501,15 @@ for match_query in e example 3 38 m '[' ';' '"  "' 'zebra.* here'; do
   fi
 done
 grep -Fq "$(printf '\033[7m')" "$fixture/match.preview"
+# Search excerpts keep the original case and show the newest match, in both layouts.
+sqlite3 "$match_db" "INSERT INTO session_v2 (id, directory, title, time_created, time_updated, parent_id, time_archived) VALUES ('ses_mixed', '/work/m', '$(printf 'long title %.0s' {1..12})', 2, 2, '', 5);
+  INSERT INTO session_message VALUES ('mx1', 'ses_mixed', 'user', 1, 1, 1, '{\"text\":\"old Quagga\"}'), ('mx2', 'ses_mixed', 'assistant', 2, 1, 1, json_object('content', json_array(json_object('type', 'reasoning', 'text', 'secret quagga'), json_object('type', 'text', 'text', printf('%200s', '') || 'The' || char(10) || 'QUAGGA answer'))));"
+for match_layout in inline parts; do
+  [ "$match_layout" = inline ] || { sqlite3 "$match_db" < "$PACKAGE_DIR/tests/fixture-parts.sql"; sqlite3 "$match_db" "INSERT INTO session_part SELECT message_id, session_id, 99, 'text', NULL, 1, 1, '{bad' FROM session_part LIMIT 1;"; }
+  match_found=$(SESH_DB="$match_db" SESH_CACHE_DIR="$fixture/match-cache-$match_layout" "$PACKAGE_DIR/bin/sesh" search quagga --archived --json)
+  "$SESH_JQ" -e 'length == 1 and (.[0] | .excerpt == "…The QUAGGA answer" and .archived and (.title | length) == 132)' <<< "$match_found" > /dev/null || { echo "$match_layout: $match_found" >&2; exit 1; }
+done
+[ "$(SESH_DB="$match_db" SESH_CACHE_DIR="$fixture/match-cache" "$PACKAGE_DIR/bin/sesh" search quagga --json)" = '[]' ]
 for match_query in '' 'dir:work' 'nothing matches this' 'Match'; do
   match_preview "$match_query"
   [ "$(sed -n 3p "$fixture/match.preview")" = 'later 300' ] || { echo "preview for '$match_query' does not start at the newest message" >&2; exit 1; }

@@ -15,6 +15,7 @@ REFRESH=0
 REFRESH_ONLY=0
 HEADER=0
 SEARCH_TEXT=0
+MATCHES=0
 WAIT_LOCK=0
 TOGGLE_SCOPE=0
 INCLUDE_ARCHIVED=0
@@ -23,7 +24,7 @@ STATE_DIR=''
 QUERY=''
 SELECTED_ID=''
 SCOPE_CWD=''
-usage() { echo "usage: ${0##*/} [--refresh [--refresh-only]] [--header] [--search-text] [--wait-lock SECONDS] --state-dir DIR [--cwd] [--limit N] [--archived] [--toggle-scope] [--query TEXT]" >&2; }
+usage() { echo "usage: ${0##*/} [--refresh [--refresh-only]] [--header] [--search-text] [--matches] [--wait-lock SECONDS] --state-dir DIR [--cwd] [--limit N] [--archived] [--toggle-scope] [--query TEXT]" >&2; }
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --wait-lock|--state-dir|--limit|--query|--selected-id)
@@ -34,6 +35,7 @@ while [ "$#" -gt 0 ]; do
     --refresh-only) REFRESH=1; REFRESH_ONLY=1 ;;
     --header) HEADER=1 ;;
     --search-text) SEARCH_TEXT=1 ;;
+    --matches) MATCHES=1 ;;
     --wait-lock) WAIT_LOCK=${2:-}; shift ;;
     --state-dir) STATE_DIR=${2:-}; shift ;;
     --cwd) SCOPE_CWD=$PWD; SCOPE_SET=1 ;;
@@ -318,6 +320,55 @@ render_rows() {
     '
 }
 
+# Sessions matching the query as a JSON array, newest first, for sesh search.
+# Titles and excerpts come from the database: snapshots keep shortened titles
+# and lowercase text. --limit counts matches here.
+matches() {
+  local rows ids needle hex parts_sql='' has_parts text_sql excerpts='[]' details='[]'
+  rows=$("$JQ_BIN" -sc --argjson pins "$("${BASH_SOURCE[0]%/*}/sesh-pins.sh" read)" --arg query "$QUERY" --arg home "$HOME" --argjson limit "$LIMIT" "${QUERY_JQ}"'
+    ($query | parse_query((now * 1000 | floor))) as $f
+    | [.[] | select(matches_parsed($f; $pins; $home))]
+    | sort_by(.updatedEpoch, .sessionId) | reverse
+    | if $limit == 0 then . else .[:$limit] end
+    | map({id: .sessionId, title, directory: .cwd, updated: (.updatedEpoch * 1000), archived: (.archived == 1),
+           pinned: (.sessionId as $id | $pins.sessions | index($id) != null)})' "$SNAPSHOT") || return 1
+  ids=$("$JQ_BIN" -r 'map(select(.id | test("^ses_[A-Za-z0-9]+$")) | "\u0027" + .id + "\u0027") | join(",")' <<< "$rows") || return 1
+  if [ -n "$ids" ]; then
+    details=$(printf '%s\n' "SELECT id, title, time_updated AS updated FROM session_v2 WHERE id IN ($ids);" | "$SQLITE_BIN" -json -readonly "$DB_PATH") || return 1
+    needle=$("$JQ_BIN" -nr --arg query "$QUERY" "${QUERY_JQ}"'$query | parse_query((now * 1000 | floor)) | .free') || return 1
+    if [ -n "$needle" ]; then
+      # Hex keeps arbitrary query text out of the SQL syntax.
+      hex=$(printf '%s' "$needle" | od -An -v -tx1 | tr -d ' \n')
+      has_parts=$(db_json "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'session_part';" | "$JQ_BIN" '.[0].n') || return 1
+      [ "$has_parts" = 0 ] || parts_sql="UNION ALL SELECT m.session_id, m.seq, p.ordinal, CASE WHEN json_valid(p.data) THEN json_extract(p.data, '\$.text') END FROM session_part p JOIN session_message m ON m.id = p.message_id WHERE m.session_id IN ($ids) AND m.type = 'assistant' AND p.type = 'text'"
+      text_sql="WITH needle(q) AS (SELECT CAST(X'$hex' AS TEXT)), msg AS (
+        SELECT session_id, seq, type, CASE WHEN json_valid(data) THEN data END AS doc FROM session_message WHERE session_id IN ($ids) AND type IN ('user', 'assistant')
+      ), part(sid, seq, ordinal, text) AS (
+        SELECT session_id, seq, -1, json_extract(doc, '\$.text') FROM msg WHERE type = 'user' AND json_type(doc, '\$.text') = 'text'
+        UNION ALL SELECT m.session_id, m.seq, CAST(c.key AS INTEGER), CASE WHEN c.type = 'object' THEN CASE WHEN json_extract(c.value, '\$.type') = 'text' THEN json_extract(c.value, '\$.text') END END
+          FROM msg m, json_each(m.doc, '\$.content') c WHERE m.type = 'assistant'
+        $parts_sql
+      ), hit AS (
+        SELECT sid, text, instr(lower(text), q) AS at, length(q) AS len, ROW_NUMBER() OVER (PARTITION BY sid ORDER BY seq DESC, ordinal DESC) AS newest
+        FROM part, needle WHERE instr(lower(text), q) > 0
+      )
+      SELECT sid AS id, substr(text, max(1, at - 40), min(at - 1, 40) + len + 80) AS excerpt, at > 41 AS more_before,
+        length(text) > max(1, at - 40) + min(at - 1, 40) + len + 79 AS more_after FROM hit WHERE newest = 1;"
+      excerpts=$(printf '%s\n' "$text_sql" | "$SQLITE_BIN" -json -readonly "$DB_PATH") || return 1
+    fi
+  fi
+  # sqlite3 -json prints nothing for zero rows.
+  "$JQ_BIN" --slurpfile details <(printf '%s' "${details:-[]}") --slurpfile excerpts <(printf '%s' "${excerpts:-[]}") '
+    ($details[0] // [] | map({key: .id, value: .}) | from_entries) as $byId
+    | ($excerpts[0] // [] | map({key: .id, value: ((if .more_before == 1 then "…" else "" end)
+        + (.excerpt | gsub("[\u0000-\u0020\u007f-\u009f]+"; " ") | ltrimstr(" ") | rtrimstr(" "))
+        + (if .more_after == 1 then "…" else "" end))}) | from_entries) as $excerptById
+    | map(. as $row | ($byId[$row.id] // {}) as $detail
+        | .title = (if ($detail.title // "") == "" then $row.title else $detail.title end)
+        | .updated = ($detail.updated // $row.updated)
+        | .excerpt = ($excerptById[$row.id] // null))' <<< "$rows"
+}
+
 release_lock() { rm -f "$LOCK/pid" 2>/dev/null || true; rmdir "$LOCK" 2>/dev/null || true; }
 acquire_lock() {
   if mkdir "$LOCK" 2>/dev/null; then printf '%s\n' "$$" > "$LOCK/pid"; return 0; fi
@@ -472,7 +523,7 @@ refresh() {
   # jq pass to assemble every record, instead of a query plus three jq processes
   # per session. Text still travels through files, never argv. Any failure leaves
   # every stale session uncached, so the next refresh retries them.
-  local has_parts parts_sql=''
+  local has_parts docs parts_sql=''
   has_parts=$("$SQLITE_BIN" -readonly "$DB_PATH" "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'session_part';" 2>/dev/null) || { set_status "$stats_failed"; return 1; }
   local extract_failed=0 parts_raw="$scratch/parts.jsonl" records="$scratch/records.jsonl"
   : > "$parts_raw"
@@ -482,10 +533,12 @@ refresh() {
     for ((i = j; i < j + 200 && i < ${#stale_ids[@]}; i++)); do
       chunk="${chunk:+$chunk,}'${stale_ids[$i]}'"
     done
+    # A malformed message is skipped; it would otherwise fail every refresh.
+    docs="SELECT session_id, seq, type, CASE WHEN json_valid(data) THEN data END AS doc FROM session_message WHERE session_id IN ($chunk)"
     # Newer databases keep assistant content in session_part, older ones inline.
     [ "$has_parts" = 0 ] || parts_sql="UNION ALL SELECT p.session_id, p.data, m.seq, p.ordinal FROM session_part p JOIN session_message m ON m.id = p.message_id WHERE p.session_id IN ($chunk) AND p.type = 'text' AND m.type = 'assistant'"
-    if ! db_json "SELECT session_id, json_object('type', 'text', 'text', json_extract(data, '\$.text')) AS data, seq, -1 AS ordinal FROM session_message WHERE session_id IN ($chunk) AND type = 'user' AND json_type(data, '\$.text') = 'text'
-      UNION ALL SELECT m.session_id, c.value AS data, m.seq, CAST(c.key AS INTEGER) AS ordinal FROM session_message m, json_each(m.data, '\$.content') c WHERE m.session_id IN ($chunk) AND m.type = 'assistant' AND json_extract(c.value, '\$.type') = 'text' $parts_sql ORDER BY session_id, seq, ordinal;" 2>/dev/null \
+    if ! db_json "SELECT session_id, json_object('type', 'text', 'text', json_extract(doc, '\$.text')) AS data, seq, -1 AS ordinal FROM ($docs) WHERE type = 'user' AND json_type(doc, '\$.text') = 'text'
+      UNION ALL SELECT m.session_id, c.value AS data, m.seq, CAST(c.key AS INTEGER) AS ordinal FROM ($docs) m, json_each(m.doc, '\$.content') c WHERE m.type = 'assistant' AND CASE WHEN c.type = 'object' THEN json_extract(c.value, '\$.type') END = 'text' $parts_sql ORDER BY session_id, seq, ordinal;" 2>/dev/null \
       | "$JQ_BIN" -c '.[]?' >> "$parts_raw"; then
       extract_failed=1
       break
@@ -581,6 +634,11 @@ if [ "$HEADER" = 1 ]; then header; exit 0; fi
 # The query without its filters, for the preview.
 if [ "$SEARCH_TEXT" = 1 ]; then
   exec "$JQ_BIN" -nr --arg query "$QUERY" "${QUERY_JQ}"'$query | parse_query((now * 1000 | floor)) | .free'
+fi
+if [ "$MATCHES" = 1 ]; then
+  DB_PATH=$(resolve_db) || exit 1
+  matches
+  exit
 fi
 if [ "$REFRESH" = 1 ] || [ "$TOGGLE_SCOPE" = 1 ]; then refresh; fi
 [ "$REFRESH_ONLY" = 1 ] && exit 0

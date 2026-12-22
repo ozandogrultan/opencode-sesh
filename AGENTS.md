@@ -44,7 +44,9 @@ HOME=/tmp/fakehome bash install.sh   # installer smoke test (never touches ~/.co
   Never hardcode install paths. `sesh-waiting.sh` owns the needs-input query
   (shared heuristic with the TUI sidebar copy, marked `NEEDS_INPUT_SQL` in
   both); `sesh-pins.sh` manages persistent session/directory pins;
-  `sesh-prune.sh` deletes stale sessions; `sesh-costs.sh` sums
+  `sesh-prune.sh` deletes stale sessions; `sesh-search.sh` is `sesh search`: one refresh into
+  a private state dir, then `sesh-list.sh --matches`, so results always follow
+  the picker's index and grammar; `sesh-costs.sh` sums
   assistant-message cost per directory. Reads go through `sqlite3 -readonly`
   (required; `opencode db` no longer exists). Sesh never writes the database
   directly; deletes go through `opencode session delete`.
