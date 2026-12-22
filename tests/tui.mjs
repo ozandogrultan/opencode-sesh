@@ -49,7 +49,7 @@ function loadDataLayer(readExtraction = async () => { throw new Error("no local 
     "setTimeout",
     "setInterval", "clearInterval", "POLL_MS", "existsSync", "spawnSync", "spawn", "stringWidth",
     `${js}
-    return { fetchEntries, buildSearchIndex, buildSearchIndexRemote, createSessionPoll, resolveDbPath, openInCmuxWorkspace, inCmux, errorReason, withReason, fitDir, contextMenuWindow, SESSION_PAGE_LIMIT, SESSION_MAX, REMOTE_CONCURRENCY, TRANSCRIPT_BATCH, newestFirst, sidebarMarker, parseSearchQuery, titleHighlightQuery, dirMatches, cutoffLabel, previewFromMatch, queryTranscriptMessages, transcriptMatchExcerpt, filterPickerEntries, queryWaitingDetails, createDbClient, DB_WORKER_SOURCE, costRowsQuery, contextMenuItems, contextMenuBox, createContextMenu, TRANSCRIPT_BATCH_BYTES, transcriptCache, clearTranscriptCache, homeDirLabels, queryRunningIds, createRunningState }`,
+    return { fetchEntries, buildSearchIndex, buildSearchIndexRemote, createSessionPoll, resolveDbPath, openInCmuxWorkspace, inCmux, errorReason, withReason, fitDir, contextMenuWindow, SESSION_PAGE_LIMIT, SESSION_MAX, REMOTE_CONCURRENCY, TRANSCRIPT_BATCH, newestFirst, sidebarMarker, parseSearchQuery, titleHighlightQuery, dirMatches, cutoffLabel, previewFromMatch, queryTranscriptMessages, transcriptMatchExcerpt, filterPickerEntries, queryWaitingDetails, createDbClient, DB_WORKER_SOURCE, costRowsQuery, contextMenuItems, contextMenuBox, createContextMenu, TRANSCRIPT_BATCH_BYTES, transcriptCache, clearTranscriptCache, homeDirLabels, queryRunningIds, createRunningState, isWorkingHere }`,
   )
   return factory(
     readExtraction,
@@ -391,7 +391,7 @@ function loadPickerWindow() {
   assert.equal(pickerLastStart(rows, 5, () => false, 1), 2)
 }
 
-const { homeDirLabels, queryRunningIds, createRunningState, fetchEntries, buildSearchIndex, SESSION_PAGE_LIMIT, SESSION_MAX, REMOTE_CONCURRENCY, newestFirst, sidebarMarker, transcriptMatchExcerpt, filterPickerEntries, queryWaitingDetails, createDbClient, DB_WORKER_SOURCE, costRowsQuery, contextMenuItems, contextMenuBox, contextMenuWindow, createContextMenu } =
+const { homeDirLabels, queryRunningIds, createRunningState, isWorkingHere, fetchEntries, buildSearchIndex, SESSION_PAGE_LIMIT, SESSION_MAX, REMOTE_CONCURRENCY, newestFirst, sidebarMarker, transcriptMatchExcerpt, filterPickerEntries, queryWaitingDetails, createDbClient, DB_WORKER_SOURCE, costRowsQuery, contextMenuItems, contextMenuBox, contextMenuWindow, createContextMenu } =
   loadDataLayer()
 
 // Fake worker that runs DB_WORKER_SOURCE against node:sqlite, with the same
@@ -750,6 +750,39 @@ function makeApi(sessions, { latency = 0 } = {}) {
     assert.equal(details.has("ses_stuck_parent"), false)
     assert.equal(details.has("ses_archived"), false)
     assert.equal(details.has("ses_subagent_question"), false)
+
+    // A long quiet tool call in a run the host reports as working is not
+    // waiting; questions, and runs blocked on a permission or form, still are.
+    {
+      const pending = { permission: {}, form: {} }
+      const statuses = { ses_stuck: "running", ses_question: "running" }
+      const store = (kind) => ({ sync: async () => {}, list: (id) => pending[kind][id] })
+      const session = {
+        status: (id) => statuses[id] ?? "idle",
+        family: (id) => (id === "ses_stuck" ? [id, "ses_stuckchild"] : [id]),
+        permission: store("permission"),
+        form: store("form"),
+      }
+      const liveClient = createDbClient(fakeWorkerFactory(sqlite))
+      const waitingNow = () => queryWaitingDetails(liveClient.run, (id) => isWorkingHere(session, id))
+      let found = await waitingNow()
+      assert.equal(found.has("ses_stuck"), false, "a working run is not stuck")
+      assert.equal(found.get("ses_question")?.reason, "question", "a running session's question still waits")
+      pending.permission.ses_stuck = [{ id: "per_1" }]
+      assert.equal((await waitingNow()).get("ses_stuck")?.reason, "stuck", "a pending permission waits")
+      pending.permission = { ses_stuckchild: [{ id: "per_2" }] }
+      assert.ok((await waitingNow()).has("ses_stuck"), "a subagent's pending permission waits")
+      pending.permission = {}
+      pending.form.ses_stuck = [{ id: "frm_1" }]
+      assert.ok((await waitingNow()).has("ses_stuck"), "a pending form waits")
+      pending.form = {}
+      session.permission.sync = async () => { throw new Error("offline") }
+      assert.ok((await waitingNow()).has("ses_stuck"), "an unknown permission state keeps the row")
+      session.permission.sync = async () => {}
+      statuses.ses_stuck = "idle"
+      assert.ok((await waitingNow()).has("ses_stuck"), "a run the host does not own keeps the DB verdict")
+      liveClient.close()
+    }
 
     // Running = root turn in flight with activity in it or a child within
     // STUCK_AFTER_MS; quiet in-flight sessions are left to needs-input.

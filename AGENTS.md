@@ -245,7 +245,11 @@ when opencode exits, the picker reopens with the query preserved.
   same `NEEDS_INPUT_SQL` heuristic as `bin/sesh-waiting.sh`. Message payloads are
   scanned only for in-flight root sessions (`time_suspended` set, `time_busy` newer
   than `time_idle`); databases lacking those columns (checked via
-  `pragma_table_info`) fall back to the full scan. The query runs in
+  `pragma_table_info`) fall back to the full scan. The TUI (sidebar, picker filter,
+  `/sesh-needs`) then drops `stuck` sessions the host reports running with no
+  pending permission or form in their family (`isWorkingHere`): one long tool call
+  writes nothing to the database. The CLI has no live status and keeps them.
+  The query runs in
   a blob Worker (`createDbClient`; failure means "local store unavailable"),
   off the TUI thread but still costing worker CPU every poll, so the shared
   poll runs it only while the sidebar is subscribed

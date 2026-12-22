@@ -914,7 +914,7 @@ function createSessionPoll(api: TuiPluginApi, refreshPins: () => void) {
       if (!active()) return
       if (wantsWaiting()) {
         try {
-          const waiting = await queryWaitingIds(dbClient.run)
+          const waiting = await queryWaitingIds(dbClient.run, api.state.session.isWorking)
           if (wantsWaiting()) {
             snapshot = { ...snapshot, waiting }
             waitingLoaded = true
@@ -1074,7 +1074,25 @@ function columnProbe(table: string, columns: string[]): (run: DbRun) => Promise<
 const hasInFlightColumns = columnProbe("session_v2", IN_FLIGHT_COLUMNS)
 const hasSessionParts = columnProbe("session_part", ["message_id", "ordinal", "type", "data"])
 
-async function queryWaitingIds(run: DbRun): Promise<Map<string, string>> {
+type SessionData = Pick<Plugin.Context["data"]["session"], "status" | "family" | "permission" | "form">
+
+// The database cannot tell a long, quiet tool call from an orphaned one. The
+// host can: its run is live and nothing in the session's family awaits a reply.
+// Any doubt (another process's run, a failed lookup) returns false.
+async function isWorkingHere(data: SessionData, id: string): Promise<boolean> {
+  try {
+    if (data.status(id) !== "running") return false
+    const pending = await Promise.all([...new Set([id, ...data.family(id)])].map(async (member) => {
+      await Promise.all([data.permission.sync(member), data.form.sync(member)])
+      return Boolean(data.permission.list(member)?.length || data.form.list(member)?.length)
+    }))
+    return !pending.includes(true) && data.status(id) === "running"
+  } catch {
+    return false
+  }
+}
+
+async function queryWaitingIds(run: DbRun, isWorking?: (id: string) => Promise<boolean>): Promise<Map<string, string>> {
   const rows = (await run(NEEDS_INPUT_SQL(Date.now() - STUCK_AFTER_MS, await hasInFlightColumns(run), await hasSessionParts(run)))) as {
     id: unknown
     reason: unknown
@@ -1086,6 +1104,7 @@ async function queryWaitingIds(run: DbRun): Promise<Map<string, string>> {
       SESSION_ID_PATTERN.test(row.id) &&
       (row.reason === "question" || row.reason === "stuck")
     ) {
+      if (row.reason === "stuck" && (await isWorking?.(row.id))) continue
       out.set(row.id, row.reason)
     }
   }
@@ -1135,8 +1154,8 @@ type WaitingDetail = { reason: "question" | "stuck"; since?: number }
 // The shared needs-input query decides *which* sessions are waiting. Read the
 // oldest still-unanswered question or stuck tool for each result so triage can
 // show how long it has waited, rather than its last (unrelated) update time.
-async function queryWaitingDetails(run: DbRun): Promise<Map<string, WaitingDetail>> {
-  const reasons = await queryWaitingIds(run)
+async function queryWaitingDetails(run: DbRun, isWorking?: (id: string) => Promise<boolean>): Promise<Map<string, WaitingDetail>> {
+  const reasons = await queryWaitingIds(run, isWorking)
   const details = new Map<string, WaitingDetail>(
     [...reasons].map(([id, reason]) => [id, { reason: reason as WaitingDetail["reason"] }]),
   )
@@ -3321,7 +3340,7 @@ const tui: TuiPlugin = async (api) => {
     let alive = true
     void (async () => {
       try {
-        const ids = await queryWaitingIds(dbClient.run)
+        const ids = await queryWaitingIds(dbClient.run, api.state.session.isWorking)
         if (alive) {
           setWaitingIds(new Set(ids.keys()))
           setWaitingCoverage("ready")
@@ -4388,7 +4407,7 @@ const tui: TuiPlugin = async (api) => {
       const { entries } = await fetchEntries(api)
       let waiting: Map<string, WaitingDetail>
       try {
-        waiting = await queryWaitingDetails(dbClient.run)
+        waiting = await queryWaitingDetails(dbClient.run, api.state.session.isWorking)
       } catch (error) {
         api.ui.toast({ message: withReason("Needs-input data unavailable", error), variant: "error" })
         return
@@ -4721,6 +4740,7 @@ function createApi(ctx: Plugin.Context) {
         status(id: string) {
           return ctx.data.session.status(id)
         },
+        isWorking: (id: string) => isWorkingHere(ctx.data.session, id),
       },
     },
     mode: {

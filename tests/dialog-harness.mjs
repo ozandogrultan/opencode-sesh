@@ -133,7 +133,7 @@ export async function createHarness({ width, height, sessions, waiting = [], cos
     theme: { current: theme },
     mode: { current: mode },
     route: { current: { name: "home" }, navigate(...args) { navigations.push(args) } },
-    state: { path: { directory: "/work/project" }, session: { status: () => "idle" } },
+    state: { path: { directory: "/work/project" }, session: { status: () => "idle", isWorking: async () => false } },
     keymap: { registerLayer(layer) { layers.add(layer); return () => layers.delete(layer) } },
     command: { register(factory) { commands = factory() } },
     slots: { register() {} },
