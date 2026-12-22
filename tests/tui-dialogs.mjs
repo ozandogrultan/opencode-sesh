@@ -755,6 +755,67 @@ await check("picker search closes an open menu and keeps the query and results i
   } finally { harness.close() }
 })
 
+for (const list of ["sidebar", "home"]) {
+  await check(`${list} search matches transcripts and filters like the picker`, async () => {
+    const harness = await createHarness({
+      width: 80, height: 30, source, indexDelay: 150, texts: { ses_dlg1: "the hidden needle answer" },
+      sessions: [session(0, "Alpha title"), session(1, "Beta title"), session(2, "Gamma title", "/work/other")],
+    })
+    const type = async (text) => {
+      await harness.setup.mockInput.typeText(text)
+      for (let i = 0; i < 4; i++) await harness.setup.flush()
+      return harness.setup.captureCharFrame()
+    }
+    const clear = async (length) => {
+      for (let i = 0; i < length; i++) harness.press("backspace")
+      for (let i = 0; i < 4; i++) await harness.setup.flush()
+    }
+    try {
+      const box = rowAt(await harness[list](), "search…")
+      await harness.setup.mockMouse.click(box.x, box.y)
+      await harness.setup.flush()
+      const busy = await type("needle")
+      assert.match(busy, /No matches · indexing transcripts 0\/3/, busy)
+      await settle(300)
+      const found = await type("")
+      assert.match(found, /Beta title/, found)
+      assert.doesNotMatch(found, /Alpha title|Gamma title|No matches|indexing/, found)
+      if (list === "sidebar") assert.match(found, /↳ .*needle/, found)
+      await clear("needle".length)
+      const filtered = await type("dir:other")
+      assert.match(filtered, /Gamma title/, filtered)
+      assert.doesNotMatch(filtered, /Alpha title|Beta title/, filtered)
+    } finally { harness.close() }
+  })
+}
+
+await check("sidebar search shows matches inside collapsed groups", async () => {
+  const harness = await createHarness({ width: 80, height: 30, source, sessions: [session(0, "Alpha title")] })
+  try {
+    const group = rowAt(await harness.sidebar(), "▾ /work/project")
+    await harness.setup.mockMouse.click(group.x, group.y)
+    await harness.setup.flush()
+    const collapsed = harness.setup.captureCharFrame()
+    assert.doesNotMatch(collapsed, /Alpha title/, collapsed)
+    const box = rowAt(collapsed, "search…")
+    await harness.setup.mockMouse.click(box.x, box.y)
+    await harness.setup.flush()
+    await harness.setup.mockInput.typeText("alpha")
+    for (let i = 0; i < 4; i++) await harness.setup.flush()
+    const frame = harness.setup.captureCharFrame()
+    assert.match(frame, /Alpha title/, frame)
+  } finally { harness.close() }
+})
+
+await check("a long sidebar list never squeezes out the search box", async () => {
+  const many = Array.from({ length: 60 }, (_, index) => session(index, `Title ${index}`))
+  const harness = await createHarness({ width: 80, height: 30, source, sessions: many })
+  try {
+    const frame = await harness.sidebar()
+    assert.match(frame, /search…/, frame)
+  } finally { harness.close() }
+})
+
 await check("needs resize keeps a noninitial selected session visible", async () => {
   const entries = Array.from({ length: 30 }, (_, index) => session(index, `Unique title ${index}`))
   const harness = await createHarness({ width: 100, height: 40, sessions: entries, waiting: entries.map((entry) => entry.id), source })

@@ -270,8 +270,6 @@ const HOME_ARMED_LABEL = "option+d again"
 const HOME_ARMED_SHORT = "delete?"
 // An armed row must still say which session it deletes.
 const HOME_ARMED_TITLE_MIN = 10
-const HOME_NO_MATCH = "No title or directory matches · option+o to search transcripts"
-const HOME_NO_MATCH_SHORT = "No matches · option+o"
 
 function armedLabel(width: number): string {
   return truncate(width > HOME_ARMED_LABEL.length ? HOME_ARMED_LABEL : HOME_ARMED_SHORT, width)
@@ -1727,7 +1725,7 @@ function createTranscriptPreview(api: TuiPluginApi) {
     disposePreviewKeys = undefined
   }
 
-  const open = (entry: Entry) => {
+  const open = (entry: Entry, needle = "") => {
     if (previewID() === entry.id) {
       close()
       return
@@ -1735,7 +1733,7 @@ function createTranscriptPreview(api: TuiPluginApi) {
     if (previewID()) close()
     setPreviewID(entry.id)
     setPreviewText("Loading…")
-    void fetchTranscriptPreview(api, entry.id).then(({ text }) => {
+    void fetchTranscriptPreview(api, entry.id, needle).then(({ text }) => {
       if (previewID() === entry.id) setPreviewText(text)
     })
     api.ui.dialog.replace(
@@ -2092,6 +2090,62 @@ function ContextMenuOverlay(props: {
   )
 }
 
+// Search for the sidebar and home lists: same index, filters and matching as
+// the picker. Transcripts are indexed only while the query has free text, and
+// again whenever a poll changes the sessions.
+function createListSearch(api: TuiPluginApi, entries: Accessor<Entry[]>, query: Accessor<string>, pins: () => Pins) {
+  const parsed = createMemo(() => parseSearchQuery(query()))
+  const [index, setIndex] = createSignal<Map<string, string>>(new Map())
+  const [progress, setProgress] = createSignal<IndexProgress>({ indexed: 0, total: 0, complete: false })
+  const wanted = createMemo(() => Boolean(parsed().text))
+  createEffect(on(wanted, (needed) => {
+    if (!needed) return
+    let alive = true
+    let building = false
+    let built = false
+    let dirty = false
+    onCleanup(() => { alive = false })
+    const build = async () => {
+      building = true
+      do {
+        dirty = false
+        // A rebuild publishes only its final state, so results never flicker.
+        const partial = !built
+        await buildSearchIndex(api, entries(), (next, current) => {
+          if (!partial && !next.complete) return
+          setProgress(next)
+          setIndex(new Map(current))
+        }, () => alive)
+        built = true
+      } while (alive && dirty && transcriptCache.size > 0)
+      building = false
+    }
+    createEffect(on(entries, (list) => {
+      if (building) dirty = true
+      // An empty cache means the local store is unusable: do not repeat the
+      // per-session remote requests on every poll.
+      else if (list.length > 0 && (!built || transcriptCache.size > 0)) void build()
+    }))
+  }))
+  const matches = createMemo(() => query().trim()
+    ? filterPickerEntries(entries(), { query: query(), waitingOnly: false, pinnedOnly: false }, index(), new Set(), pins().sessions)
+    : entries())
+  // Set while results may be incomplete.
+  const status = createMemo(() => {
+    const { indexed, total, complete } = progress()
+    if (!wanted() || total === 0) return undefined
+    if (!complete) return `indexing transcripts ${indexed}/${total}`
+    return indexed < total ? `${indexed} of ${total} transcripts indexed` : undefined
+  })
+  return {
+    matches,
+    status,
+    text: () => parsed().text,
+    titleQuery: (entry: Entry) => titleHighlightQuery(entry.title, parsed()),
+    excerpt: (entry: Entry) => transcriptMatchExcerpt(index().get(entry.id), entry, query()),
+  }
+}
+
 type PinProps = { pins: () => Pins; onTogglePin: (kind: keyof Pins, value: string) => void; poll: ReturnType<typeof createSessionPoll> }
 
 function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
@@ -2128,14 +2182,8 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
     setPolledRunning(snapshot.running ?? new Set())
   }, { waiting: true })))
 
-  const filteredEntries = createMemo(() => {
-    const q = query().trim().toLowerCase()
-    const ordered = entries()
-    if (!q) return ordered
-    return ordered.filter(
-      (entry) => entry.title.toLowerCase().includes(q) || entry.dir.toLowerCase().includes(q),
-    )
-  })
+  const search = createListSearch(props.api, entries, query, () => props.pins())
+  const filteredEntries = search.matches
 
   const shownEntries = createMemo(() => filteredEntries())
 
@@ -2150,7 +2198,7 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
     const pending = waitingEntries()
     if (pending.length > 0) {
       rows.push({ kind: "group", dir: NEEDS_INPUT_DIR, label: "Needs input", count: pending.length })
-      if (!collapsed()[NEEDS_INPUT_DIR]) {
+      if (!collapsed()[NEEDS_INPUT_DIR] || query().trim()) {
         for (let i = 0; i < pending.length; i++) {
           rows.push({ kind: "item", entry: pending[i], last: i === pending.length - 1 })
         }
@@ -2174,7 +2222,7 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
     for (const group of ordered) {
       const sessions = newestFirst(group.list)
       rows.push({ kind: "group", dir: group.dir, label: prettyDir(group.dir, home), count: group.list.length })
-      if (collapsed()[group.dir]) continue
+      if (collapsed()[group.dir] && !query().trim()) continue
       for (let i = 0; i < sessions.length; i++) {
         rows.push({ kind: "item", entry: sessions[i], last: i === sessions.length - 1 })
       }
@@ -2351,7 +2399,7 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
     registerLayer: (layer) => props.api.keymap.registerLayer(layer),
     actions: {
       open: (entry) => void openSession(entry),
-      preview: (entry) => preview.open(entry),
+      preview: (entry) => preview.open(entry, search.text()),
       workspace: (entry) => openInCmuxWorkspace(props.api, entry),
       fork: (entry) => void forkSession(props.api, entry),
       rename: (entry) => openRenameDialog(props.api, props.poll, entry),
@@ -2455,7 +2503,7 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
     }
   })
 
-  const openSidebarPreview = (entry: Entry) => preview.open(entry)
+  const openSidebarPreview = (entry: Entry) => preview.open(entry, search.text())
 
   const hoveredEntry = createMemo(() => entries().find((entry) => entry.id === hovered()))
   createEffect(() => {
@@ -2613,6 +2661,7 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
       >
         <box
           flexDirection="row"
+          flexShrink={0}
           gap={1}
           paddingRight={1}
           backgroundColor={searching() ? theme().backgroundElement : RGBA.fromInts(0, 0, 0, 0)}
@@ -2659,7 +2708,7 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
                 toggleGroup(row.dir)
               }}>
                 <text flexGrow={1} flexShrink={1} wrapMode="none">
-                  <span style={{ fg: theme().textMuted }}>{collapsed()[row.dir] ? "▸ " : "▾ "}</span>
+                  <span style={{ fg: theme().textMuted }}>{collapsed()[row.dir] && !query().trim() ? "▸ " : "▾ "}</span>
                   <b>{props.pins().directories.includes(row.dir) ? "★ " : ""}{truncate(row.label, SIDEBAR_GROUP_WIDTH - (props.pins().directories.includes(row.dir) ? 2 : 0))}</b>
                 </text>
                 <text flexShrink={0} style={{ fg: theme().textMuted }}>
@@ -2668,10 +2717,10 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
               </box>
             )
             const marker = createMemo(() => markerOf(row.entry.id))
+            const excerpt = createMemo(() => search.excerpt(row.entry))
             return (
               <box
-                flexDirection="row"
-                gap={1}
+                flexDirection="column"
                 paddingLeft={1}
                 paddingRight={1}
                 backgroundColor={
@@ -2705,6 +2754,7 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
                   }
                 }}
               >
+                <box flexDirection="row" gap={1}>
                 <text flexShrink={0}>
                   <span style={{ fg: theme().textMuted }}>{row.last ? "└" : "├"}</span>
                   <span
@@ -2724,20 +2774,31 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
                 <Highlighted
                   fit
                   text={`${props.pins().sessions.includes(row.entry.id) ? "★ " : ""}${truncate(row.entry.title, SIDEBAR_TITLE_WIDTH - (props.pins().sessions.includes(row.entry.id) ? 2 : 0))}`}
-                  query={query()}
+                  query={search.titleQuery(row.entry)}
                   color={isPendingDelete(row.entry.id) ? theme().error : theme().text}
                   matchColor={theme().warning}
                 />
                 <text flexShrink={0} style={{ fg: isPendingDelete(row.entry.id) ? theme().error : theme().textMuted }}>
                   {isPendingDelete(row.entry.id) ? "option+d again" : ago(row.entry.updated)}
                 </text>
+                </box>
+                <Show when={excerpt()}>
+                  {(match: Accessor<string>) => (
+                    <box flexDirection="row" gap={1} paddingLeft={2}>
+                      <text flexShrink={0} style={{ fg: theme().textMuted }}>↳</text>
+                      <Highlighted fit text={match()} query={search.text()} color={theme().textMuted} matchColor={theme().warning} />
+                    </box>
+                  )}
+                </Show>
               </box>
             )
           }}
         </For>
         </scrollbox>
-        <Show when={query().trim() && filteredEntries().length === 0}>
-            <text style={{ fg: theme().textMuted }}>No title or directory matches · option+o to search transcripts</text>
+        <Show when={query().trim() && (search.status() || filteredEntries().length === 0)}>
+            <text flexShrink={0} style={{ fg: theme().textMuted }}>
+              {[filteredEntries().length === 0 ? "No matches" : "", search.status()].filter(Boolean).join(" · ")}
+            </text>
         </Show>
         <Show when={navActive()}>
           <box paddingTop={1}>
@@ -2856,7 +2917,7 @@ function HomeSessions(props: { api: TuiPluginApi } & PinProps) {
     registerLayer: (layer) => props.api.keymap.registerLayer(layer),
     actions: {
       open: (entry) => props.api.route.navigate("session", { sessionID: entry.id }),
-      preview: (entry) => preview.open(entry),
+      preview: (entry) => preview.open(entry, search.text()),
       workspace: (entry) => openInCmuxWorkspace(props.api, entry),
       fork: (entry) => void forkSession(props.api, entry),
       rename: (entry) => openRenameDialog(props.api, props.poll, entry),
@@ -2957,7 +3018,7 @@ function HomeSessions(props: { api: TuiPluginApi } & PinProps) {
           key: "alt+p",
           desc: "Preview session transcript",
           preventDefault: true,
-          cmd: () => preview.open(entry),
+          cmd: () => preview.open(entry, search.text()),
         },
         {
           key: "alt+d",
@@ -2987,15 +3048,8 @@ function HomeSessions(props: { api: TuiPluginApi } & PinProps) {
     setPolledRunning(snapshot.running ?? new Set())
   })))
 
-  const filtered = createMemo(() => {
-    const q = query().trim().toLowerCase()
-    const list = q
-      ? entries().filter(
-          (entry) => entry.title.toLowerCase().includes(q) || entry.dir.toLowerCase().includes(q),
-        )
-      : entries()
-    return pinnedFirst(list, props.pins())
-  })
+  const search = createListSearch(props.api, entries, query, () => props.pins())
+  const filtered = createMemo(() => pinnedFirst(search.matches(), props.pins()))
 
   createEffect(() => {
     const state = menuState()
@@ -3143,7 +3197,7 @@ function HomeSessions(props: { api: TuiPluginApi } & PinProps) {
                 <box width={columns().title} flexShrink={0} overflow="hidden">
                   <Highlighted
                     text={truncate(`${props.pins().sessions.includes(entry.id) || (columns().dir === 0 && props.pins().directories.includes(entry.dir)) ? "★ " : ""}${entry.title}`, columns().title - 1)}
-                    query={query()}
+                    query={search.titleQuery(entry)}
                     color={theme().text}
                     matchColor={theme().warning}
                   />
@@ -3167,7 +3221,7 @@ function HomeSessions(props: { api: TuiPluginApi } & PinProps) {
             )}
           </For>
           <Show when={visible().length === 0}>
-              <text height={1} flexShrink={0} wrapMode="none" overflow="hidden" style={{ fg: theme().textMuted }}>{listWidth() >= HOME_NO_MATCH.length ? HOME_NO_MATCH : HOME_NO_MATCH_SHORT}</text>
+              <text height={1} flexShrink={0} wrapMode="none" overflow="hidden" style={{ fg: theme().textMuted }}>{["No matches", search.status()].filter(Boolean).join(" · ")}</text>
           </Show>
         </Show>
       </box>

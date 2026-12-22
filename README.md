@@ -192,7 +192,7 @@ database, and sessions are counted only once.
 
 ### Search filters
 
-Both pickers accept the same filters alongside normal search text:
+Both pickers and the sidebar and home search boxes accept the same filters alongside normal search text:
 
 | Filter | Matches |
 | --- | --- |
@@ -308,8 +308,10 @@ the `opencode.json` entry unchanged:
 }
 ```
 
-When the section is visible, click its `search…` box (also on the home list, whose header reads `Recent sessions (option+o all)`) to filter sessions in place; click
-elsewhere or press Esc to leave search. Click the **Sessions** heading to drive
+When the section is visible, click its `search…` box (also on the home list, whose header reads `Recent sessions (option+o all)`) to search sessions in place; click
+elsewhere or press Esc to leave search. Both boxes match titles, directories and
+transcript text and accept the same [filters](#search-filters) as the picker;
+the sidebar also shows a short excerpt under transcript matches. Click the **Sessions** heading to drive
 the list from the keyboard instead of the mouse (`↑`/`↓` to move, Enter to open,
 Option-P to preview, Option-S to pin a session, Option-R to pin its directory,
 Option-D to arm deletion, Esc to leave). Press Option-D again, `y`, or Enter to confirm

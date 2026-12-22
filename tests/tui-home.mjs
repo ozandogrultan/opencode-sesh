@@ -85,6 +85,8 @@ const { code } = transformSync(source + fixture, {
 })
 const { HomeFixture, searchBindings, captureSearchInput } = await import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`)
 
+// Search must never index the developer's own sessions.
+process.env.SESH_DB = "/nonexistent/opencode.db"
 const setup = await createTestRenderer({ width: 80, height: 24 })
 const [message, setMessage] = createSignal("first line\nsecond line\nthird line\nfourth line\nfifth line\nsixth line")
 const [dimensions, setDimensions] = createSignal({ width: 80, height: 24 })
@@ -362,7 +364,7 @@ try {
   {
     const header = frame().split("\n").find((line) => line.includes("Recent"))
     assert.match(header, /…\S*xyz/, "a long query must show its last characters\n" + frame())
-    assert.match(frame(), /No matches · option\+o/, "no-match notice must fit a narrow list\n" + frame())
+    assert.match(frame(), /No matches/, "no-match notice must fit a narrow list\n" + frame())
   }
   for (let i = 0; i < 26; i++) press("backspace")
   press("escape")
@@ -404,14 +406,14 @@ try {
   for (const key of "missing") press(key)
   await setup.flush()
   assertLayout(0)
-  assert.match(frame(), /No title or directory matches/)
+  assert.match(frame(), /No matches/)
   assert.ok(layers.size > 0)
   await resize(80, 22)
   assertLayout(0)
   assert.doesNotMatch(frame(), /Recent sessions/)
   assert.equal(layers.size, 0)
   await resize(80, 24)
-  assert.match(frame(), /No title or directory matches/)
+  assert.match(frame(), /No matches/)
   // Clear the retained query through its visible clear action.
   const queryLines = frame().split("\n")
   const queryY = queryLines.findIndex((line) => line.includes("✕"))

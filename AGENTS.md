@@ -264,6 +264,11 @@ when opencode exits, the picker reopens with the query preserved.
   removes the row only after the server confirms; Ctrl-F forks through
   `api.client.session.fork`; Ctrl-G scopes the list to the selected session's
   project.
+- **List search:** the sidebar and home boxes go through `createListSearch`,
+  which uses the picker's `buildSearchIndex` and `filterPickerEntries`; keep all
+  three searches equivalent. It indexes only while the query has free text and
+  re-indexes when a poll changes the sessions. Searching shows matches inside
+  collapsed groups. Only the sidebar shows excerpts; home rows stay one line.
 - **Picker search:** pages the global session list (`SESSION_PAGE_LIMIT`, capped
   at `SESSION_MAX` and reported when truncated) rather than a fixed-size
   window, then indexes transcript text for **every** session in batches
