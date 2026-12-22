@@ -886,9 +886,9 @@ function makeApi(sessions, { latency = 0 } = {}) {
       assert.ok(start >= 0 && start + size <= 6)
     }
   }
-  assert.deepEqual(labels(contextMenuItems(false, false)), ["Open", "Preview transcript", "Fork", "Pin", "Delete"])
+  assert.deepEqual(labels(contextMenuItems(false, false)), ["Open", "Preview transcript", "Fork", "Rename", "Pin", "Archive", "Delete"])
   assert.deepEqual(labels(contextMenuItems(true, true)), [
-    "Open", "Preview transcript", "Open in new cmux workspace", "Fork", "Unpin", "Delete",
+    "Open", "Preview transcript", "Open in new cmux workspace", "Fork", "Rename", "Unpin", "Archive", "Delete",
   ])
 
   const box = (x, y, width, height, cols = 80, rows = 24) => contextMenuBox({ x, y, width, height }, cols, rows)
@@ -912,7 +912,7 @@ function makeApi(sessions, { latency = 0 } = {}) {
     const states = []
     let registered = 0
     const actions = Object.fromEntries(
-      ["open", "preview", "fork", "pin", "workspace", "delete"].map((name) => [name, (e) => calls.push([name, e.id])]),
+      ["open", "preview", "fork", "rename", "pin", "archive", "workspace", "delete"].map((name) => [name, (e) => calls.push([name, e.id])]),
     )
     const menu = createContextMenu({
       registerLayer: (layer) => {
@@ -982,7 +982,7 @@ function makeApi(sessions, { latency = 0 } = {}) {
     assert.equal(h.menu.current().index, 2)
     h.menu.activate()
     h.menu.open(entry, 1, 1)
-    h.menu.select(4)
+    h.menu.select(5)
     h.menu.activate()
     h.menu.open(entry, 1, 1)
     h.menu.activate(0)
@@ -1046,7 +1046,7 @@ function makeApi(sessions, { latency = 0 } = {}) {
   {
     const h = harness()
     h.menu.open(entry, 1, 1)
-    h.menu.select(4)
+    h.menu.select(6)
     h.menu.activate()
     assert.equal(h.menu.current().confirming, true)
     assert.deepEqual(h.calls, [], "delete waits for confirmation")
@@ -1057,14 +1057,14 @@ function makeApi(sessions, { latency = 0 } = {}) {
     assert.equal(h.layers.size, 0)
 
     h.menu.open(entry, 1, 1)
-    h.menu.select(4)
+    h.menu.select(6)
     h.menu.activate()
     h.press("escape")
     assert.deepEqual(h.calls, [])
     assert.equal(h.layers.size, 0)
 
     h.menu.open(entry, 1, 1)
-    h.menu.select(4)
+    h.menu.select(6)
     h.menu.activate()
     h.press("up")
     h.press("enter")
@@ -1558,12 +1558,22 @@ function makeApi(sessions, { latency = 0 } = {}) {
   release()
   await delay(10)
   assert.deepEqual(seen.at(-1).entries, entries.slice(1), "an earlier poll cannot restore a deleted row")
+  // A rename shows at once, and an earlier poll cannot bring the old title back.
+  tick()
+  await delay(0)
+  const target = entries[1].id
+  subscribe.rename(target, "renamed")
+  const titleOf = () => seen.at(-1).entries.find((entry) => entry.id === target).title
+  assert.equal(titleOf(), "renamed")
+  release()
+  await delay(10)
+  assert.equal(titleOf(), "renamed")
   first()
   assert.equal(clears, 0)
   second()
   assert.equal(clears, 1)
   tick()
-  assert.equal(refreshes, 3)
+  assert.equal(refreshes, 4)
 }
 
 // A failed second page must never replace a complete list with a partial one.

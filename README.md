@@ -151,6 +151,8 @@ bash install.sh --uninstall   # from source
 | Ctrl-S / Ctrl-D | Pin or unpin the selected session / directory |
 | Ctrl-P | Toggle the transcript preview |
 | `?` (empty query) | Toggle shortcut help |
+| Ctrl-R | Rename the selected session (empty input cancels) |
+| Ctrl-O | Archive the selected session, or restore an archived one |
 | Ctrl-X | Delete the selected session (asks to confirm) |
 | Escape | Exit |
 
@@ -233,6 +235,18 @@ sesh --print --json --query "auth" | jq -r .cwd
 Deleting is irreversible, so the picker asks before dispatching it, and a
 non-interactive `sesh-delete.sh` refuses unless given `--yes`.
 
+Archiving hides a session without deleting it and needs no confirmation. It also
+leaves the needs-input list, even if the agent is still running. To restore one,
+run `sesh --archived`, select it and press Ctrl-O. Without the terminal picker,
+use the session's id:
+
+```bash
+opencode api session.update --param sessionID=ses_... -d '{"archived":false}'
+```
+
+Renaming, archiving and restoring count as an update, so the session sorts as
+recent.
+
 ### TUI picker
 
 | Key | Action |
@@ -248,6 +262,7 @@ non-interactive `sesh-delete.sh` refuses unless given `--yes`.
 | Enter | Open the selected session |
 | Option-D | Arm deletion; press Option-D again, `y`, or Enter to confirm |
 | Ctrl-F | Fork the selected session |
+| Right-click | Action menu: open, preview, fork, rename, pin, archive, delete |
 | Ctrl-G | Toggle scope: the selected session's project, or every project |
 | Option-W / Option-K | Show only sessions needing input / pinned sessions |
 | Option-S / Option-R (or Ctrl-S / Ctrl-D) | Pin or unpin the selected session / directory |
@@ -262,7 +277,9 @@ under a stationary pointer. Option-P opens a full-size transcript preview over
 the picker; use ↑/↓ or Ctrl-P/Ctrl-N to preview other sessions, then Esc to
 return to the list.
 Right-click a session in the sidebar, home list or picker to open its action
-menu: open, preview, fork, pin/unpin, or delete with confirmation. Inside cmux
+menu: open, preview, fork, rename, pin/unpin, archive, or delete with
+confirmation. Rename opens a dialog (Enter saves, Esc cancels). An archived
+session can only be [restored outside the TUI](#terminal-picker-1). Inside cmux
 (detected from `CMUX_WORKSPACE_ID`), the menu also offers opening the session in
 a new workspace at its directory. Use ↑/↓ and Enter to choose an action, or Esc
 to dismiss the menu (in the picker, Esc closes the menu before the picker).

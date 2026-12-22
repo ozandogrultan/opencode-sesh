@@ -106,6 +106,8 @@ export async function createHarness({ width, height, sessions, waiting = [], cos
   const toasts = []
   const navigations = []
   const forgotten = []
+  const renamed = []
+  const updates = []
   let cleared = 0
   let backdropPresses = 0
   let listedSessions = [...sessions]
@@ -151,6 +153,15 @@ export async function createHarness({ width, height, sessions, waiting = [], cos
         messages: async () => ({ data: transcript ? [{ info: { role: "assistant" }, parts: [{ type: "text", text: transcript }] }] : [] }),
         delete: async ({ sessionID }) => { listedSessions = listedSessions.filter((entry) => entry.id !== sessionID); return {} },
         fork: async () => ({ data: { id: "ses_forked" } }),
+        update: async (request) => {
+          updates.push(request)
+          listedSessions = listedSessions.map((entry) => entry.id !== request.sessionID ? entry : {
+            ...entry,
+            title: request.title ?? entry.title,
+            time: { ...entry.time, archived: request.archived ? Date.now() : undefined },
+          })
+          return {}
+        },
       },
     },
   }
@@ -164,6 +175,16 @@ export async function createHarness({ width, height, sessions, waiting = [], cos
     }
     return waiting.map((id) => ({ id, reason: "question" }))
   })
+  // A list's poll that re-publishes on forget/rename like the shared one.
+  const mockPoll = (entries, rest) => {
+    let publish
+    let current = entries
+    const emit = () => publish({ entries: current, running: new Set(), failed: false, ...rest })
+    return Object.assign((listener) => { publish = listener; emit(); return () => {} }, {
+      forget(id) { forgotten.push(id); current = current.filter((entry) => entry.id !== id); emit() },
+      rename(id, title) { renamed.push([id, title]); current = current.map((entry) => entry.id === id ? { ...entry, title } : entry); emit() },
+    })
+  }
   let disposeRoot
   createRoot((dispose) => {
     disposeRoot = dispose
@@ -187,7 +208,7 @@ export async function createHarness({ width, height, sessions, waiting = [], cos
     return setup.captureCharFrame()
   }
   return {
-    api, setup, panel, layers, toasts, navigations, forgotten, command, show, setMode,
+    api, setup, panel, layers, toasts, navigations, forgotten, renamed, updates, command, show, setMode,
     // Resize the terminal and the dialog host together, as the real host does.
     async resize(columns, rows, dialogWidth) {
       setup.resize(columns, rows)
@@ -198,6 +219,7 @@ export async function createHarness({ width, height, sessions, waiting = [], cos
       return setup.captureCharFrame()
     },
     run(slash) { commands.find((entry) => entry.slash?.name === slash).onSelect() },
+    get dialogs() { return dialogs },
     get cleared() { return cleared },
     get backdropPresses() { return backdropPresses },
     get spawns() { return globalThis.__seshSpawns },
@@ -215,7 +237,7 @@ export async function createHarness({ width, height, sessions, waiting = [], cos
       const entries = sessions.map((entry) => ({ id: entry.id, title: entry.title, dir: entry.directory, group: entry.directory, updated: entry.time.updated }))
       await render(() => panel.SidebarHost({ width, height, panelProps: {
         api, pins: () => ({ sessions: [], directories: [] }), onTogglePin() {},
-        poll: Object.assign((listener) => { listener({ entries, waiting: new Map(waiting.map((id) => [id, "question"])), running: new Set(), failed: false }); return () => {} }, { forget: (id) => forgotten.push(id) }),
+        poll: mockPoll(entries, { waiting: new Map(waiting.map((id) => [id, "question"])) }),
       } }), setup.renderer)
       await setup.flush()
       await setup.flush()
@@ -226,7 +248,7 @@ export async function createHarness({ width, height, sessions, waiting = [], cos
       const entries = sessions.map((entry) => ({ id: entry.id, title: entry.title, dir: entry.directory, group: entry.directory, updated: entry.time.updated }))
       await render(() => panel.HomeHost({ width, height, panelProps: {
         api, pins: () => ({ sessions: [], directories: [] }), onTogglePin() {},
-        poll: Object.assign((listener) => { listener({ entries, waiting: new Map(), running: new Set(), failed: false }); return () => {} }, { forget: (id) => forgotten.push(id) }),
+        poll: mockPoll(entries, { waiting: new Map() }),
       } }), setup.renderer)
       for (let i = 0; i < 5; i++) await setup.flush()
       return setup.captureCharFrame()

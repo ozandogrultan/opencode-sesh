@@ -11,6 +11,9 @@ sesh shortcuts
   Ctrl-S            Pin / unpin selected session
   Ctrl-D            Pin / unpin selected directory
   ?                 Toggle this help
+  Ctrl-R            Rename the selected session
+  Ctrl-O            Archive the selected session, or restore an archived one
+                    (find archived sessions with: sesh --archived)
   Ctrl-X            Delete the selected session (asks to confirm)
   Escape            Exit the picker
 

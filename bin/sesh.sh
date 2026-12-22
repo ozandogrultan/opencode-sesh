@@ -101,6 +101,7 @@ q_list=$(shell_quote "$SCRIPT_DIR/sesh-list.sh")
 q_worker=$(shell_quote "$SCRIPT_DIR/sesh-refresh-worker.sh")
 q_preview=$(shell_quote "$SCRIPT_DIR/sesh-preview.sh")
 q_delete=$(shell_quote "$SCRIPT_DIR/sesh-delete.sh")
+q_update=$(shell_quote "$SCRIPT_DIR/sesh-update.sh")
 q_pins=$(shell_quote "$SCRIPT_DIR/sesh-pins.sh")
 q_shortcuts=$(shell_quote "$SCRIPT_DIR/sesh-shortcuts.sh")
 q_state=$(shell_quote "$state_dir")
@@ -136,6 +137,8 @@ preview_cmd="if [ -f $q_state/help ]; then $q_shortcuts; else $q_preview $q_stat
 help_bind="?:transform:[ -z {q} ] && ( [ -f $q_state/help ] && rm -f $q_state/help && echo hide-preview || ( : > $q_state/help && echo show-preview+refresh-preview ) ) || echo 'put(?)'"
 toggle_cmd="$q_list --toggle-scope --wait-lock 12 --state-dir $q_state >/dev/null"
 delete_cmd="$q_delete $q_state {2}"
+rename_cmd="$q_update rename $q_state {2}"
+archive_cmd="$q_update archive $q_state {2}"
 pin_session_cmd="$q_pins toggle-session {2}"
 pin_directory_cmd="$q_pins toggle-directory {5}"
 
@@ -144,12 +147,17 @@ while :; do
   header_line=$("$SCRIPT_DIR/sesh-list.sh" --header --state-dir "$state_dir" 2>/dev/null || true)
   selection=''
   set +e
+  # Ctrl-C at an action prompt also reaches this shell, which runs the trap
+  # only once fzf returns. A handler (not '') leaves children interruptible.
+  trap : INT
   selection=$(FZF_DEFAULT_COMMAND='printf ""' FZF_DEFAULT_OPTS='' FZF_DEFAULT_OPTS_FILE='' "$SESH_FZF" --print-query --expect=ctrl-f --query="$query" --ansi --delimiter=$'\t' --with-nth=4 --id-nth=6 --disabled --layout=reverse --info=hidden --prompt='❯ ' \
     --preview="$preview_cmd" --preview-window='right,50%,wrap,hidden' \
     --header-first --header="$header_line" \
     --bind='ctrl-p:toggle-preview' \
     --bind="$help_bind" \
     --bind="ctrl-x:track-current+execute($delete_cmd)+transform-header($header_cmd)+reload-sync($cache_cmd)" \
+    --bind="ctrl-r:track-current+execute($rename_cmd)+transform-header($header_cmd)+reload-sync($cache_cmd)" \
+    --bind="ctrl-o:track-current+execute($archive_cmd)+transform-header($header_cmd)+reload-sync($cache_cmd)" \
     --bind="ctrl-g:track-current+execute($toggle_cmd)+transform-header($header_cmd)+reload-sync($cache_cmd)" \
     --bind="ctrl-s:track-current+execute-silent($pin_session_cmd)+reload-sync($cache_cmd)" \
     --bind="ctrl-d:track-current+execute-silent($pin_directory_cmd)+reload-sync($cache_cmd)" \
@@ -158,6 +166,7 @@ while :; do
     --bind="start:transform-header($header_cmd)+reload-sync:$start_cmd" \
     --bind="every(3):bg-transform-header($header_cmd)+bg-transform:$q_worker publish --tick $publish_args")
 status=$?
+trap 'exit 130' INT
 set -e
 case "$status" in 0) ;; 1|130) exit 0;; *) echo "sesh: picker failed ($status)" >&2; exit "$status";; esac
 # --print-query precedes the --expect key (empty for Enter), then the row.

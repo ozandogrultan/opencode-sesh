@@ -81,6 +81,15 @@ if sys.argv[1:3] == ['api', 'session.fork']:
 if sys.argv[1:3] == ['session', 'delete']:
     with sqlite3.connect(root / 'opencode.db') as db:
         db.execute('DELETE FROM session_v2 WHERE id = ?', (sys.argv[3],))
+if sys.argv[1:3] == ['api', 'session.update']:
+    if (root / 'update-fail').exists():
+        sys.exit(1)
+    sid, body = sys.argv[4].split('=', 1)[1], json.loads(sys.argv[6])
+    with sqlite3.connect(root / 'opencode.db') as db:
+        if 'title' in body:
+            db.execute('UPDATE session_v2 SET title = ?, time_updated = time_updated + 1 WHERE id = ?', (body['title'], sid))
+        if 'archived' in body:
+            db.execute('UPDATE session_v2 SET time_archived = ?, time_updated = time_updated + 1 WHERE id = ?', (5 if body['archived'] else None, sid))
 """)
         stub.chmod(0o700)
         self.env["SESH_OPENCODE"] = str(stub)
@@ -321,6 +330,104 @@ exec {shlex.quote(self.env["SESH_SQLITE"])} "$@"
                 db.execute("SELECT id FROM session_v2 ORDER BY id").fetchall(),
                 [("ses_alpha",), ("ses_beta",)],
             )
+
+    def test_rename_key_prompts_and_updates(self):
+        self.start()
+        self.key(b"\x12")  # Ctrl-R
+        self.until(lambda: b"New title" in self.screen)
+        self.assertIn(b"Current title: auth beta", self.screen)
+        self.key(b"\r")
+        self.until(lambda: b"title was not changed" in self.screen)
+        self.key(b"x")  # dismisses the pause
+        self.settle(0.5)
+        self.assertEqual(self.actions(), [])
+        self.screen = b""
+        self.key(b"\x12")
+        self.until(lambda: b"New title" in self.screen)
+        title = 'auth "renamed" \u00fcn\u00ef'
+        self.key(title.encode() + b"\r")
+        self.until(lambda: bool(self.actions()))
+        args = self.actions()[0]["args"]
+        self.assertEqual(
+            args[:4], ["api", "session.update", "--param", "sessionID=ses_beta"]
+        )
+        self.assertEqual(json.loads(args[5]), {"title": title})
+
+    def interrupt_prompt(self, key, prompt):
+        self.start()
+        self.screen = b""
+        self.key(key)
+        self.until(lambda: prompt in self.screen)
+        self.settle(0.3)
+        self.screen = b""
+        self.key(b"\x03")  # Ctrl-C
+        self.until(lambda: b"all dirs" in self.screen)
+        self.settle(1)
+        self.assertEqual(os.waitpid(self.pid, os.WNOHANG), (0, 0))
+        self.assertEqual(self.actions(), [])
+        # The interrupt must not fire once fzf returns the next selection.
+        self.key(b"\r")
+        self.until(lambda: bool(self.actions()))
+        self.assertEqual(self.actions()[0]["args"], ["--session", "ses_beta"])
+
+    def test_interrupted_rename_prompt_keeps_the_picker(self):
+        self.interrupt_prompt(b"\x12", b"New title")
+
+    def test_interrupted_delete_prompt_keeps_the_picker(self):
+        self.interrupt_prompt(b"\x18", b"[y/N]")
+
+    def test_failed_update_releases_the_lock_before_pausing(self):
+        (self.root / "update-fail").touch()
+        self.start()
+        self.screen = b""
+        self.key(b"\x0f")  # Ctrl-O
+        self.until(lambda: b"Press any key" in self.screen)
+        self.assertIn(b"could not update the session", self.screen)
+        self.until(
+            lambda: not list((self.root / "tmp").glob("*/refresh.lock")), timeout=5
+        )
+        self.key(b"x")
+
+    def test_rename_waits_for_a_running_refresh(self):
+        self.start()
+        state = next((self.root / "tmp").glob("*/snapshot.jsonl")).parent
+        self.screen = b""
+        self.key(b"\x12")  # Ctrl-R
+        self.until(lambda: b"New title" in self.screen)
+        lock = state / "refresh.lock"
+        self.until(lambda: self.take_lock(lock))
+        self.key(b"kept title\r")
+        self.settle(1.5)
+        self.assertEqual(self.actions(), [])
+        lock.rmdir()
+        self.until(lambda: bool(self.actions()))
+        self.assertEqual(
+            json.loads(self.actions()[0]["args"][5]), {"title": "kept title"}
+        )
+
+    def take_lock(self, lock):
+        try:
+            lock.mkdir()
+            return True
+        except FileExistsError:
+            return False
+
+    def test_archive_says_how_to_restore(self):
+        self.start()
+        self.screen = b""
+        self.key(b"\x0f")  # Ctrl-O
+        self.until(lambda: b"Archived. To restore" in self.screen)
+
+    def test_archive_key_archives_then_restores(self):
+        self.start("--archived")
+        for expected in (True, False):
+            count = len(self.actions())
+            self.key(b"\x0f")  # Ctrl-O
+            self.until(lambda: len(self.actions()) > count)
+            self.assertEqual(
+                json.loads(self.actions()[-1]["args"][5]), {"archived": expected}
+            )
+            self.settle(1)
 
     def disappearance(self, final=False):
         self.start("--query", "auth")

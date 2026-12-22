@@ -427,7 +427,7 @@ function openInCmuxWorkspace(api: TuiPluginApi, entry: Entry) {
   })
 }
 
-type MenuAction = "open" | "preview" | "workspace" | "fork" | "pin" | "delete" | "confirm" | "cancel"
+type MenuAction = "open" | "preview" | "workspace" | "fork" | "rename" | "pin" | "archive" | "delete" | "confirm" | "cancel"
 type MenuItem = { id: MenuAction; label: string }
 type MenuState = { entry: Entry; x: number; y: number; items: MenuItem[]; index: number; confirming: boolean }
 type MenuLayer = {
@@ -439,7 +439,7 @@ type ContextMenuHost = {
   // Dialogs own input in modal mode, so the picker's menu registers there.
   mode?: MenuLayer["mode"]
   registerLayer: (layer: MenuLayer) => () => void
-  actions: Record<"open" | "preview" | "workspace" | "fork" | "pin" | "delete", (entry: Entry) => void>
+  actions: Record<"open" | "preview" | "workspace" | "fork" | "rename" | "pin" | "archive" | "delete", (entry: Entry) => void>
   pinned: (entry: Entry) => boolean
   cmux: () => boolean
   blocked: () => boolean
@@ -461,7 +461,9 @@ function contextMenuItems(pinned: boolean, cmux: boolean): MenuItem[] {
     { id: "preview", label: "Preview transcript" },
     ...(cmux ? [{ id: "workspace" as const, label: "Open in new cmux workspace" }] : []),
     { id: "fork", label: "Fork" },
+    { id: "rename", label: "Rename" },
     { id: "pin", label: pinned ? "Unpin" : "Pin" },
+    { id: "archive", label: "Archive" },
     { id: "delete", label: "Delete" },
   ]
 }
@@ -875,8 +877,9 @@ function createSessionPoll(api: TuiPluginApi, refreshPins: () => void) {
   // Whether `snapshot.waiting` came from a poll that ran the query; a poll
   // without waiting listeners clears it so a later subscriber never sees a stale set.
   let waitingLoaded = false
-  // Only an already-running poll can carry a pre-delete snapshot.
+  // Only an already-running poll can carry a pre-delete or pre-rename snapshot.
   const deleted = new Set<string>()
+  const renamed = new Map<string, string>()
   const active = () => listeners.size > 0
   const wantsWaiting = () => [...listeners.values()].some(Boolean)
   const load = () => {
@@ -888,7 +891,9 @@ function createSessionPoll(api: TuiPluginApi, refreshPins: () => void) {
         if (!active()) return
         const previous = new Map(snapshot.entries.map((entry) => [entry.id, entry]))
         const visible = deleted.size ? result.entries.filter((entry) => !deleted.has(entry.id)) : result.entries
-        const entries = visible.map((entry) => {
+        const entries = visible.map((listed) => {
+          const title = renamed.get(listed.id)
+          const entry = title === undefined ? listed : { ...listed, title }
           const old = previous.get(entry.id)
           return old && old.title === entry.title && old.dir === entry.dir && old.group === entry.group && old.updated === entry.updated ? old : entry
         })
@@ -924,7 +929,7 @@ function createSessionPoll(api: TuiPluginApi, refreshPins: () => void) {
         waitingLoaded = false
       }
       for (const listener of [...listeners.keys()]) listener(snapshot)
-    })().finally(() => { deleted.clear(); inFlight = undefined })
+    })().finally(() => { deleted.clear(); renamed.clear(); inFlight = undefined })
   }
   const subscribe = (listener: (snapshot: SessionSnapshot) => void, options: { waiting?: boolean } = {}) => {
     const needsWaiting = options.waiting === true
@@ -948,6 +953,11 @@ function createSessionPoll(api: TuiPluginApi, refreshPins: () => void) {
     if (inFlight) deleted.add(id)
     if (!snapshot.entries.some((entry) => entry.id === id)) return
     snapshot = { ...snapshot, entries: snapshot.entries.filter((entry) => entry.id !== id) }
+    for (const listener of [...listeners.keys()]) listener(snapshot)
+  }
+  subscribe.rename = (id: string, title: string) => {
+    if (inFlight) renamed.set(id, title)
+    snapshot = { ...snapshot, entries: snapshot.entries.map((entry) => entry.id === id ? { ...entry, title } : entry) }
     for (const listener of [...listeners.keys()]) listener(snapshot)
   }
   return subscribe
@@ -1907,6 +1917,99 @@ async function forkSession(api: TuiPluginApi, entry: Entry, beforeOpen?: () => v
   }
 }
 
+// The rename dialog shared by every list; an inline <input> in a slot gets no
+// keyboard focus. `done` runs once the rename is saved, failed or cancelled.
+function openRenameDialog(api: TuiPluginApi, poll: ReturnType<typeof createSessionPoll>, entry: Entry, done?: () => void) {
+  const current = entry.title === "(untitled)" ? "" : entry.title.replace(/\s+/g, " ")
+  let value = current
+  let open = true
+  let dispose: (() => void) | undefined
+  const release = () => {
+    open = false
+    dispose?.()
+    dispose = undefined
+  }
+  const close = () => {
+    release()
+    api.ui.dialog.clear()
+  }
+  const cancel = () => {
+    if (!open) return
+    close()
+    done?.()
+  }
+  const submit = async () => {
+    if (!open) return
+    const title = value.trim()
+    if (!title) {
+      api.ui.toast({ message: "A title cannot be blank", variant: "warning" })
+      return
+    }
+    if (title === current) return cancel()
+    close()
+    try {
+      const result = await api.client.session.update({ sessionID: entry.id, title })
+      if (result && "error" in result && result.error) throw result.error
+      poll.rename(entry.id, title)
+      api.ui.toast({ message: `Renamed to "${truncate(title, 40)}"`, variant: "info" })
+    } catch (error) {
+      api.ui.toast({ message: withReason("Could not rename session", error), variant: "error" })
+    }
+    // A dialog opened while the request was in flight stays, the host's included.
+    if (!api.ui.dialog.open && api.mode.current() === BASE_MODE) done?.()
+  }
+  api.ui.dialog.replace(
+    () => (
+      <box
+        flexDirection="column"
+        paddingLeft={4}
+        paddingRight={4}
+        paddingBottom={1}
+        gap={1}
+        backgroundColor={api.theme.current.backgroundPanel}
+      >
+        <box flexDirection="row" justifyContent="space-between">
+          <text attributes={TextAttributes.BOLD}>Rename session</text>
+          <text style={{ fg: api.theme.current.textMuted }} onMouseUp={cancel}>esc</text>
+        </box>
+        <input
+          focused
+          value={current}
+          focusedBackgroundColor={api.theme.current.backgroundPanel}
+          focusedTextColor={api.theme.current.text}
+          cursorColor={api.theme.current.primary}
+          onInput={(next) => { value = next }}
+          onSubmit={() => void submit()}
+        />
+        <text style={{ fg: api.theme.current.textMuted }}>enter save · esc cancel</text>
+      </box>
+    ),
+    release,
+  )
+  dispose = api.keymap.registerLayer({
+    mode: "modal",
+    priority: 20,
+    bindings: [{ key: "escape", desc: "Cancel rename", preventDefault: true, cmd: cancel }],
+  })
+}
+
+// Archiving is reversible, so it needs no confirmation. The row leaves the
+// lists only once the server accepted it.
+async function archiveSession(api: TuiPluginApi, poll: ReturnType<typeof createSessionPoll>, entry: Entry): Promise<boolean> {
+  try {
+    const result = await api.client.session.update({ sessionID: entry.id, archived: true })
+    if (result && "error" in result && result.error) throw result.error
+  } catch (error) {
+    api.ui.toast({ message: withReason("Could not archive session", error), variant: "error" })
+    return false
+  }
+  poll.forget(entry.id)
+  api.ui.toast({ message: "Archived. To restore: sesh --archived, then Ctrl-O", variant: "info" })
+  const route = api.route.current
+  if ("params" in route && (route.params as any)?.sessionID === entry.id) api.route.navigate("home")
+  return true
+}
+
 // The action menu shared by the sidebar, the home list and the picker. It is
 // portaled to the renderer root so it can overlap whatever hosts it.
 function ContextMenuOverlay(props: {
@@ -2250,7 +2353,9 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
       preview: (entry) => preview.open(entry),
       workspace: (entry) => openInCmuxWorkspace(props.api, entry),
       fork: (entry) => void forkSession(props.api, entry),
+      rename: (entry) => openRenameDialog(props.api, props.poll, entry),
       pin: (entry) => props.onTogglePin("sessions", entry.id),
+      archive: (entry) => void archiveSession(props.api, props.poll, entry),
       delete: (entry) => void deleteEntry(entry),
     },
     pinned: (entry) => props.pins().sessions.includes(entry.id),
@@ -2753,7 +2858,9 @@ function HomeSessions(props: { api: TuiPluginApi } & PinProps) {
       preview: (entry) => preview.open(entry),
       workspace: (entry) => openInCmuxWorkspace(props.api, entry),
       fork: (entry) => void forkSession(props.api, entry),
+      rename: (entry) => openRenameDialog(props.api, props.poll, entry),
       pin: (entry) => props.onTogglePin("sessions", entry.id),
+      archive: (entry) => void archiveSession(props.api, props.poll, entry),
       delete: (entry) => void deleteEntry(entry),
     },
     pinned: (entry) => props.pins().sessions.includes(entry.id),
@@ -3464,6 +3571,14 @@ const tui: TuiPlugin = async (api) => {
       }
     }
 
+    const archiveEntry = async (entry: Entry) => {
+      cancelDelete()
+      if (!(await archiveSession(api, poll, entry))) return
+      const position = selectableEntries().findIndex((item) => item.id === entry.id)
+      deletedAt = position < 0 ? undefined : position
+      setAllEntries((current) => current.filter((item) => item.id !== entry.id))
+    }
+
     const armDelete = (entry: Entry) => {
       setPendingDelete(entry)
       if (confirmTimer) clearTimeout(confirmTimer)
@@ -3544,7 +3659,12 @@ const tui: TuiPlugin = async (api) => {
           openInCmuxWorkspace(api, entry)
         },
         fork: (entry) => void forkEntry(entry),
+        rename: (entry) => {
+          close()
+          openRenameDialog(api, poll, entry, () => void openPicker(true))
+        },
         pin: (entry) => onTogglePin("sessions", entry.id),
+        archive: (entry) => void archiveEntry(entry),
         delete: (entry) => void deleteEntry(entry),
       },
       pinned: (entry) => pins().sessions.includes(entry.id),
@@ -4623,6 +4743,10 @@ function createApi(ctx: Plugin.Context) {
         },
       },
       session: {
+        async update(req: { sessionID: string; title?: string; archived?: boolean }) {
+          await ctx.client.session.update(req)
+          return { data: undefined as undefined, error: undefined as unknown }
+        },
         async delete(req: { sessionID: string; directory?: string }) {
           await ctx.client.session.remove({ sessionID: req.sessionID })
           return { data: undefined }

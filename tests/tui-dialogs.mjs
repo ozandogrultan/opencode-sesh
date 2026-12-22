@@ -228,7 +228,14 @@ for (const [width, height] of [[44, 14], [80, 24]]) {
         await harness.setup.flush()
         await harness.setup.flush()
         const frame = harness.setup.captureCharFrame()
-        for (const label of ["Open", "Preview transcript", "Fork", "Pin", "Delete"]) assert.ok(frame.includes(label), `missing ${label}\n${frame}`)
+        // A short terminal windows the items, so walk the menu to see them all.
+        let seen = frame
+        for (let i = 0; i < 7; i++) {
+          harness.press("down")
+          await harness.setup.flush()
+          seen += harness.setup.captureCharFrame()
+        }
+        for (const label of ["Open", "Preview transcript", "Fork", "Rename", "Pin", "Archive", "Delete"]) assert.ok(seen.includes(label), `missing ${label}\n${frame}`)
         assert.equal(frame.includes("Open in new cmux workspace"), cmux, frame)
         for (const kept of ["Sessions (12)", "Search title", "Project: all"]) {
           assert.ok(frame.includes(kept), `the menu must not cover ${kept}\n${frame}`)
@@ -355,7 +362,7 @@ await check("home right-click opens the same action menu", async () => {
     await harness.setup.flush()
     await harness.setup.flush()
     const menu = harness.setup.captureCharFrame()
-    for (const label of ["Open", "Preview transcript", "Fork", "Pin", "Delete"]) assert.ok(menu.includes(label), `missing ${label}\n${menu}`)
+    for (const label of ["Open", "Preview transcript", "Fork", "Rename", "Pin", "Archive", "Delete"]) assert.ok(menu.includes(label), `missing ${label}\n${menu}`)
     harness.press("escape")
     await harness.setup.flush()
     assert.ok(!harness.setup.captureCharFrame().includes("Preview transcript"))
@@ -462,6 +469,143 @@ await check("picker pins with option+s/r and ctrl+s/d; option+k filters pinned",
     assert.ok(harness.setup.captureCharFrame().includes("★ Pinned"), "option+k toggles the pinned filter")
   } finally { harness.close() }
 })
+
+const few = [session(0, "Alpha title"), session(1, "Beta title")]
+const settleList = async (harness) => {
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  await harness.setup.flush()
+}
+// Right-click a row of the rendered list and release on a menu item.
+async function chooseFromMenu(harness, title, item) {
+  const row = rowAt(harness.setup.captureCharFrame(), title)
+  await harness.setup.mockMouse.click(row.x, row.y, 2)
+  await harness.setup.flush()
+  const at = rowAt(harness.setup.captureCharFrame(), item)
+  await harness.setup.mockMouse.click(at.x, at.y)
+  await settleList(harness)
+}
+async function withPicker(fn) {
+  const harness = await createHarness({ width: 100, height: 30, sessions: few, source })
+  try {
+    await harness.show(await harness.command("sesh"), 96)
+    await fn(harness, () => harness.show(harness.dialogs.at(-1), 96))
+  } finally { harness.close() }
+}
+
+await check("picker rename prefills the title, saves on Enter and returns to the picker", () => withPicker(async (harness, show) => {
+  await chooseFromMenu(harness, "Beta title", "Rename")
+  assert.ok((await show()).includes("Rename session"))
+  assert.ok(harness.setup.captureCharFrame().includes("Beta title"), "prefilled")
+  await harness.setup.mockInput.typeText(" v2")
+  harness.setup.mockInput.pressEnter()
+  await settleList(harness)
+  assert.deepEqual(harness.updates, [{ sessionID: "ses_dlg1", title: "Beta title v2" }])
+  assert.ok((await show()).includes("Beta title v2"), "the reopened picker shows the new title")
+}))
+
+await check("rename refuses a blank title and Esc cancels back to the picker", () => withPicker(async (harness, show) => {
+  await chooseFromMenu(harness, "Beta title", "Rename")
+  await show()
+  for (let i = 0; i < "Beta title".length; i++) harness.setup.mockInput.pressBackspace()
+  await harness.setup.mockInput.typeText("   ")
+  harness.setup.mockInput.pressEnter()
+  await settleList(harness)
+  assert.deepEqual(harness.updates, [])
+  assert.equal(harness.toasts.at(-1).message, "A title cannot be blank")
+  const opened = harness.dialogs.length
+  harness.press("escape")
+  await settleList(harness)
+  assert.equal(harness.dialogs.length, opened + 1)
+  assert.ok((await show()).includes("Sessions (2)"))
+  assert.deepEqual(harness.updates, [])
+}))
+
+await check("rename failure names its cause and leaves a newer dialog alone", () => withPicker(async (harness, show) => {
+  harness.api.client.session.update = async () => {
+    harness.api.ui.dialog.open = true
+    throw new Error("database is locked")
+  }
+  await chooseFromMenu(harness, "Beta title", "Rename")
+  await show()
+  const opened = harness.dialogs.length
+  await harness.setup.mockInput.typeText("!")
+  harness.setup.mockInput.pressEnter()
+  await settleList(harness)
+  assert.equal(harness.toasts.at(-1).message, "Could not rename session: database is locked")
+  assert.equal(harness.dialogs.length, opened, "the picker must not replace a dialog opened meanwhile")
+  assert.deepEqual(harness.renamed, [])
+}))
+
+await check("rename skips an unchanged title and reports a returned error", () => withPicker(async (harness, show) => {
+  await chooseFromMenu(harness, "Beta title", "Rename")
+  await show()
+  harness.setup.mockInput.pressEnter()
+  await settleList(harness)
+  assert.deepEqual(harness.updates, [])
+  assert.ok((await show()).includes("Sessions (2)"), "the picker reopens")
+
+  harness.api.client.session.update = async () => ({ error: { message: "not found" } })
+  await chooseFromMenu(harness, "Beta title", "Rename")
+  await show()
+  await harness.setup.mockInput.typeText("!")
+  harness.setup.mockInput.pressEnter()
+  await settleList(harness)
+  assert.equal(harness.toasts.at(-1).message, "Could not rename session: not found")
+  assert.deepEqual(harness.renamed, [])
+}))
+
+await check("rename does not reopen the picker over another host dialog", () => withPicker(async (harness, show) => {
+  harness.api.client.session.update = async () => { harness.setMode("modal"); return {} }
+  await chooseFromMenu(harness, "Beta title", "Rename")
+  await show()
+  const opened = harness.dialogs.length
+  await harness.setup.mockInput.typeText("!")
+  harness.setup.mockInput.pressEnter()
+  await settleList(harness)
+  assert.deepEqual(harness.toasts.at(-1).message, 'Renamed to "Beta title!"')
+  assert.equal(harness.dialogs.length, opened)
+}))
+
+await check("archiving goes home only from the archived session", () => withPicker(async (harness) => {
+  harness.api.route.current = { name: "session", params: { sessionID: "ses_dlg0" } }
+  await chooseFromMenu(harness, "Beta title", "Archive")
+  assert.deepEqual(harness.navigations, [])
+  await chooseFromMenu(harness, "Alpha title", "Archive")
+  assert.deepEqual(harness.navigations, [["home"]])
+}))
+
+await check("picker archive removes the row only once the server confirms", () => withPicker(async (harness) => {
+  const update = harness.api.client.session.update
+  harness.api.client.session.update = async () => { throw new Error("database is locked") }
+  await chooseFromMenu(harness, "Beta title", "Archive")
+  assert.equal(harness.toasts.at(-1).message, "Could not archive session: database is locked")
+  assert.ok(harness.setup.captureCharFrame().includes("Beta title"))
+  harness.api.client.session.update = update
+  await chooseFromMenu(harness, "Beta title", "Archive")
+  assert.deepEqual(harness.updates, [{ sessionID: "ses_dlg1", archived: true }])
+  assert.match(harness.toasts.at(-1).message, /sesh --archived/)
+  const frame = harness.setup.captureCharFrame()
+  assert.ok(!frame.includes("Beta title") && frame.includes("Alpha title"), frame)
+}))
+
+for (const list of ["sidebar", "home"]) {
+  await check(`${list} menu archives and renames`, async () => {
+    const harness = await createHarness({ width: 80, height: 24, sessions: few, source })
+    try {
+      await harness[list]()
+      await chooseFromMenu(harness, "Beta title", "Archive")
+      assert.deepEqual(harness.forgotten, ["ses_dlg1"])
+      assert.ok(!harness.setup.captureCharFrame().includes("Beta title"))
+      await chooseFromMenu(harness, "Alpha title", "Rename")
+      await harness.show(harness.dialogs.at(-1), 76)
+      await harness.setup.mockInput.typeText(" v2")
+      harness.setup.mockInput.pressEnter()
+      await settleList(harness)
+      assert.deepEqual(harness.renamed, [["ses_dlg0", "Alpha title v2"]])
+      assert.equal(harness.dialogs.length, 1, "no picker opens for a list rename")
+    } finally { harness.close() }
+  })
+}
 
 await check("failure toasts include the error reason and fall back to plain text", async () => {
   const harness = await createHarness({ width: 80, height: 24, sessions, source })
@@ -649,7 +793,7 @@ await check("picker 44x14 menu with the status line visible keeps the selected i
     }
     inside("Open")
     assert.ok(frame().includes("▼") && !frame().includes("▲"), "items hide below the first window\n" + frame())
-    for (let i = 0; i < 5; i++) harness.press("down")
+    for (let i = 0; i < 7; i++) harness.press("down")
     await harness.setup.flush()
     inside("Delete")
     assert.ok(frame().includes("▲") && !frame().includes("▼"), "only earlier items are hidden at the end\n" + frame())
@@ -869,7 +1013,7 @@ for (const view of ["home", "sidebar", "picker"]) {
         if (key === "alt+d") harness.press(key)
         await harness.setup.flush()
         assert.deepEqual(deleted, [], "the old session must not be deleted")
-        for (let i = 0; i < 4; i++) harness.press("down")
+        for (let i = 0; i < 6; i++) harness.press("down")
         harness.press("enter")
         await harness.setup.flush()
         assert.match(harness.setup.captureCharFrame(), /Confirm delete/)

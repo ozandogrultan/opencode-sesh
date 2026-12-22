@@ -257,6 +257,7 @@ for path in \
   bin/sesh-costs.sh \
   bin/sesh-delete.sh \
   bin/sesh-pins.sh \
+  bin/sesh-update.sh \
   bin/sesh-prune.sh \
   bin/sesh-refresh-worker.sh \
   bin/sesh-search.sh \

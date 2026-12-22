@@ -50,7 +50,7 @@ acquire_lock() {
 # against the snapshot below, so a session that vanishes meanwhile still loses.
 if [ "$assume_yes" = 0 ]; then
   if [ -t 0 ]; then
-    title=$("$JQ_BIN" -r --arg sid "$session_id" 'select(.sessionId == $sid) | .title // ""' "$snapshot" 2>/dev/null || true)
+    title=$("$JQ_BIN" -r --arg sid "$session_id" 'select(.sessionId == $sid) | .title // "" | gsub("[\u0000-\u001f\u007f-\u009f]"; " ")' "$snapshot" 2>/dev/null || true)
     [ -n "$title" ] || title='untitled'
     printf '%s' "Delete \"$title\" ($session_id)? [y/N] "
     reply=''

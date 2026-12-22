@@ -44,6 +44,9 @@ HOME=/tmp/fakehome bash install.sh   # installer smoke test (never touches ~/.co
   Never hardcode install paths. `sesh-waiting.sh` owns the needs-input query
   (shared heuristic with the TUI sidebar copy, marked `NEEDS_INPUT_SQL` in
   both); `sesh-pins.sh` manages persistent session/directory pins;
+  `sesh-update.sh` renames (Ctrl-R) and archives or restores (Ctrl-O) through
+  `opencode api session.update`, choosing the direction from the snapshot's
+  `archived` field;
   `sesh-prune.sh` deletes stale sessions; `sesh-search.sh` is `sesh search`: one refresh into
   a private state dir, then `sesh-list.sh --matches`, so results always follow
   the picker's index and grammar; `sesh-costs.sh` sums
@@ -221,7 +224,11 @@ when opencode exits, the picker reopens with the query preserved.
   a row and option+d deletes one (armed, then confirmed). Right-clicking a
   sidebar, home or picker row opens one shared action context menu
   (`createContextMenu` + `ContextMenuOverlay`: open, preview, cmux workspace
-  only when `inCmux()` — `CMUX_WORKSPACE_ID` — fork, pin/unpin, delete). The
+  only when `inCmux()` — `CMUX_WORKSPACE_ID` — fork, rename, pin/unpin, archive, delete). Rename
+  (`openRenameDialog`, shared; an inline slot input gets no focus) refuses blank
+  titles and reopens the picker it came from; `poll.rename` updates the lists at
+  once. Archive drops the row only after the server confirms; the TUI has no
+  restore. The
   picker's menu registers its key layer in `modal` mode, stays inside the list
   area (`createMenuView` bounds; borderless when squeezed, and windowed by
   `contextMenuWindow` so the selected item is always visible when the items
@@ -285,7 +292,7 @@ when opencode exits, the picker reopens with the query preserved.
   no-op when absent, and `sesh --check` reports when the installed copy differs
   from the bundled one.
 
-Failure toasts (delete, fork, pins, session load, needs-input and cost data)
+Failure toasts (delete, rename, archive, fork, pins, session load, needs-input and cost data)
 go through `withReason(message, error)`, which appends the error's message
 when it has one (preferring `.message` / `.data.message`) and keeps the plain
 text otherwise; markup-looking strings (proxy error pages) are ignored.
@@ -366,7 +373,7 @@ clear a dialog (`forkEntry` checks `alive`).
   the picker (it just prompts the model), so never ship one; the installer
   removes any leftover `commands/sesh.md`. The command API never passes slash
   arguments, so subcommands are separate registrations (`/sesh-costs`,
-  `/sesh-needs`) — all read-only. Destructive actions stay CLI-only.
+  `/sesh-needs`) — all read-only. Slash commands never mutate sessions.
 - Do not bind `<leader>l` (native `session_list`) or shadow the native
   `/sessions` command.
 - **The sidebar never binds arrow keys globally.** Keyboard navigation is

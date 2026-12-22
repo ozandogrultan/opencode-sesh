@@ -381,6 +381,75 @@ fi
 "$SESH_JQ" -s -e '([.[] | .sessionId] | index("ses_beta") | not)' "$state/snapshot.jsonl" >/dev/null
 [ "$(sqlite3 "$SESH_DB" "SELECT count(*) FROM session_v2 WHERE id = 'ses_beta';")" = 0 ]
 
+# 7b. Rename and archive/restore go through the session.update API with a
+# jq-built body, then refresh the snapshot.
+update="$PACKAGE_DIR/bin/sesh-update.sh"
+cat > "$fixture/stubbin/opencode-update" <<'STUB'
+#!/bin/bash
+[ "$1 $2 $3" = "api session.update --param" ] && [ "$5" = -d ] || exit 2
+[ ! -e "${UPDATE_LOG%/*}/update-fail" ] || { echo 'HTTP 404 Not Found'; exit 1; }
+id=${4#sessionID=}
+printf '%s' "$6" > "$UPDATE_LOG"
+body=${6//\'/\'\'}
+exec sqlite3 "$SESH_DB" "UPDATE session_v2 SET
+  title = COALESCE(json_extract('$body', '\$.title'), title),
+  time_archived = CASE json_extract('$body', '\$.archived') WHEN 1 THEN 5 WHEN 0 THEN NULL ELSE time_archived END,
+  time_updated = time_updated + 1 WHERE id = '$id';"
+STUB
+chmod +x "$fixture/stubbin/opencode-update"
+export UPDATE_LOG="$fixture/update-body"
+update_state="$fixture/update-state"
+mkdir -p "$update_state"
+"$PACKAGE_DIR/bin/sesh-refresh-worker.sh" init --state-dir "$update_state" --scope '' --limit 0
+"$SESH_JQ" -c '.archived = 1' "$update_state/settings.json" > "$update_state/settings.tmp"
+mv "$update_state/settings.tmp" "$update_state/settings.json"
+"$PACKAGE_DIR/bin/sesh-list.sh" --refresh --state-dir "$update_state" >/dev/null
+update_id=$("$SESH_JQ" -rs '[.[] | select(.archived == 0)][0].sessionId' "$update_state/snapshot.jsonl")
+run_update() { SESH_OPENCODE="$fixture/stubbin/opencode-update" "$update" "$@" </dev/null; }
+snapshot_field() { "$SESH_JQ" -r --arg sid "$update_id" "select(.sessionId == \$sid) | .$1" "$update_state/snapshot.jsonl"; }
+
+odd_title=$'it\'s "quoted" \\ $(x)\nsecond ünïcode ✓'
+run_update rename "$update_state" "$update_id" "  $odd_title  " >/dev/null
+[ "$("$SESH_JQ" -r .title "$UPDATE_LOG")" = "$odd_title" ]
+[ "$(sqlite3 "$SESH_DB" "SELECT title FROM session_v2 WHERE id = '$update_id';")" = "$odd_title" ]
+[ "$(snapshot_field title)" = "${odd_title/$'\n'/ }" ]
+printf 'typed title\n' | SESH_OPENCODE="$fixture/stubbin/opencode-update" "$update" rename "$update_state" "$update_id" >/dev/null
+[ "$(snapshot_field title)" = 'typed title' ]
+rm "$UPDATE_LOG"
+for blank in '' '   ' $' \t\n '; do
+  refused=$(run_update rename "$update_state" "$update_id" "$blank")
+  grep -Fq 'title was not changed' <<<"$refused"
+done
+refused=$(run_update rename "$update_state" "$update_id")
+grep -Fq 'title was not changed' <<<"$refused"
+run_update rename "$update_state" '' >/dev/null
+run_update archive "$update_state" '' >/dev/null
+refused=$(run_update archive "$update_state" "ses_x'; --")
+grep -Fq 'Invalid session identity' <<<"$refused"
+[ ! -e "$UPDATE_LOG" ]
+
+# The prompt shows the current title without its control characters.
+"$SESH_JQ" -c --arg sid "$update_id" 'if .sessionId == $sid then .title = "a\u001b]0;x\u0007b" else . end' "$update_state/snapshot.jsonl" > "$update_state/snapshot.tmp"
+mv "$update_state/snapshot.tmp" "$update_state/snapshot.jsonl"
+refused=$(run_update rename "$update_state" "$update_id")
+grep -Fq 'Current title: a ]0;x b' <<<"$refused"
+
+run_update archive "$update_state" "$update_id" >/dev/null
+[ "$(cat "$UPDATE_LOG")" = '{"archived":true}' ]
+[ "$(snapshot_field archived)" = 1 ]
+run_update archive "$update_state" "$update_id" >/dev/null
+[ "$(cat "$UPDATE_LOG")" = '{"archived":false}' ]
+[ "$(snapshot_field archived)" = 0 ]
+
+touch "$fixture/update-fail"
+if failed=$(run_update archive "$update_state" "$update_id"); then
+  echo 'a failed update exited successfully' >&2; exit 1
+fi
+grep -Fq 'could not update the session' <<<"$failed"
+[ ! -e "$update_state/refresh.lock" ]
+rm "$fixture/update-fail"
+sqlite3 "$SESH_DB" "UPDATE session_v2 SET title = 'restored fixture title' WHERE id = '$update_id';"
+
 # 8. fzf version gate: reject below 0.73, accept exactly 0.73 (P1).
 fzf_stub="$fixture/fzf-stub"
 write_fzf_version() {
