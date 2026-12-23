@@ -15,22 +15,23 @@ import { render } from "@opentui/solid"
 
 export const sourcePath = new URL("../tui-plugins/sesh-panel/tui.tsx", import.meta.url)
 
-// Tests must never exec the real cmux CLI, even when the suite itself runs
-// inside a cmux terminal. The panel's child_process import is replaced by a
-// recorder (globalThis.__seshSpawns), and every CMUX_* variable is dropped so
-// cmux detection starts false; tests opt in by setting CMUX_WORKSPACE_ID.
+// Tests must never exec the real cmux or herdr-app CLI, even when the suite
+// itself runs inside one of them. The panel's child_process import is replaced
+// by a recorder (globalThis.__seshSpawns), and the variables that select a
+// workspace command are dropped; tests opt in by setting them.
 const spawnStub = `data:text/javascript;base64,${Buffer.from(
   `import { spawnSync } from "node:child_process"
 export { spawnSync }
 export const spawn = (...args) => { (globalThis.__seshSpawns ??= []).push(args); return { on() {} } }`,
 ).toString("base64")}`
 export const resolvePanelImport = (specifier) => (specifier === "node:child_process" ? spawnStub : import.meta.resolve(specifier))
-export function stripCmuxEnv() {
-  const saved = Object.entries(process.env).filter(([name]) => name.startsWith("CMUX_"))
+const isWorkspaceEnv = (name) => name.startsWith("CMUX_") || name === "HC_TERMINAL_ID"
+export function stripWorkspaceEnv() {
+  const saved = Object.entries(process.env).filter(([name]) => isWorkspaceEnv(name))
   for (const [name] of saved) delete process.env[name]
   globalThis.__seshSpawns = []
   return () => {
-    for (const name of Object.keys(process.env)) if (name.startsWith("CMUX_")) delete process.env[name]
+    for (const name of Object.keys(process.env)) if (isWorkspaceEnv(name)) delete process.env[name]
     for (const [name, value] of saved) process.env[name] = value
   }
 }
@@ -96,14 +97,17 @@ export const session = (index, title, dir = "/work/project") => ({
   time: { created: Date.now() - index * 60000 - 5000, updated: Date.now() - index * 60000 },
 })
 
-export async function createHarness({ width, height, sessions, waiting = [], costRows = [], transcript = "", source, indexDelay = 0, messages = [], texts = {} }) {
-  const restoreEnv = stripCmuxEnv()
+export async function createHarness({ width, height, sessions, waiting = [], costRows = [], transcript = "", source, indexDelay = 0, messages = [], texts = {}, options = {} }) {
+  const restoreEnv = stripWorkspaceEnv()
   const panel = await loadPanel(source)
   const setup = await createTestRenderer({ width, height })
   const dialogs = []
   let commands = []
   const layers = new Set()
   const toasts = []
+  const copies = []
+  let copyResult = true
+  setup.renderer.copyToClipboard = (text) => { copies.push(text); return copyResult }
   const navigations = []
   const forgotten = []
   const renamed = []
@@ -129,6 +133,7 @@ export async function createHarness({ width, height, sessions, waiting = [], cos
   const previousPins = process.env.SESH_PINS_FILE
   process.env.SESH_PINS_FILE = join(dir, "pins.json")
   const api = {
+    options,
     renderer: setup.renderer,
     theme: { current: theme },
     mode: { current: mode },
@@ -208,7 +213,8 @@ export async function createHarness({ width, height, sessions, waiting = [], cos
     return setup.captureCharFrame()
   }
   return {
-    api, setup, panel, layers, toasts, navigations, forgotten, renamed, updates, command, show, setMode,
+    api, setup, panel, layers, toasts, navigations, forgotten, renamed, updates, copies, command, show, setMode,
+    set copyResult(value) { copyResult = value },
     // Resize the terminal and the dialog host together, as the real host does.
     async resize(columns, rows, dialogWidth) {
       setup.resize(columns, rows)

@@ -279,10 +279,38 @@ return to the list.
 Right-click a session in the sidebar, home list or picker to open its action
 menu: open, preview, fork, rename, pin/unpin, archive, or delete with
 confirmation. Rename opens a dialog (Enter saves, Esc cancels). An archived
-session can only be [restored outside the TUI](#terminal-picker-1). Inside cmux
-(detected from `CMUX_WORKSPACE_ID`), the menu also offers opening the session in
-a new workspace at its directory. Use ↑/↓ and Enter to choose an action, or Esc
+session can only be [restored outside the TUI](#terminal-picker-1). The menu also
+has **Open in new workspace** or, where no [workspace command](#workspace-command)
+applies, **Copy resume command**. Use ↑/↓ and Enter to choose an action, or Esc
 to dismiss the menu (in the picker, Esc closes the menu before the picker).
+
+### Workspace command
+
+**Open in new workspace** runs the first of these that applies:
+
+1. the `workspaceCommand` plugin option;
+2. Herdr, when `HC_TERMINAL_ID` is set: `herdr-app do space.new`;
+3. [cmux](https://cmux.dev), when `CMUX_WORKSPACE_ID` is set: `cmux new-workspace`.
+
+`workspaceCommand` is a program and its arguments, set in the plugin's `options`
+(see the entry form below), for example for tmux:
+
+```json
+"options": { "workspaceCommand": ["tmux", "new-window", "-c", "{dir}", "opencode", "--session", "{id}"] }
+```
+
+It overrides detection everywhere; to choose per environment, point it at a
+script of your own. `{id}`, `{title}` and `{dir}` are replaced inside each
+argument. `{title}` is the session id for an untitled session, and `{dir}` is the
+TUI's current directory for a session without one. The program is started
+directly, without a shell. If it passes an argument on to a shell, keep
+`{title}` and `{dir}` out of that argument: only `{id}` is safe there. A value
+that is not an array of strings starting with a program name is ignored, with a
+warning when the TUI starts.
+
+**Copy resume command** copies `cd '<dir>' && opencode --session <id>` for a
+POSIX shell. It writes the clipboard through the terminal (OSC 52), which some
+terminals ignore.
 
 ### TUI sidebar and home list
 
@@ -378,7 +406,7 @@ All variables are optional.
 
 ## Integrations
 
-sesh is terminal-agnostic apart from the TUI's cmux workspace action. The
+sesh is terminal-agnostic apart from the TUI's [workspace command](#workspace-command). The
 [`contrib/cmux/`](contrib/cmux/README.md) directory shows how to drive it from
 cmux — command-palette entries, shortcuts, resuming a session in its own
 workspace, and a global "resume from anywhere" hotkey — all caller-side.

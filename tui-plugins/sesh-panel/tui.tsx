@@ -401,31 +401,81 @@ function withReason(message: string, error: unknown): string {
   return reason ? `${message}: ${reason}` : message
 }
 
-// cmux exports CMUX_WORKSPACE_ID to every process in its terminals, so the TUI
-// only sees it when opencode was started inside one; read at use, never cached.
-function inCmux(): boolean {
-  return Boolean(process.env.CMUX_WORKSPACE_ID)
+type WorkspaceSession = { id: string; dir: string; title: string }
+type WorkspaceCommand = (session: WorkspaceSession) => string[]
+
+// First match wins. Herdr precedes cmux because either can inherit the other's
+// variables when one is launched from the other.
+const WORKSPACE_BUILTINS: { env: string; argv: WorkspaceCommand }[] = [
+  {
+    env: "HC_TERMINAL_ID",
+    argv: ({ id, dir, title }) => [
+      "herdr-app", "do", "space.new",
+      JSON.stringify({ name: title, folder: dir || undefined, argv: ["opencode", "--session", id] }),
+    ],
+  },
+  {
+    env: "CMUX_WORKSPACE_ID",
+    // cmux runs --command through a shell: only the validated id may appear in it.
+    argv: ({ id, dir, title }) => [
+      "cmux", "new-workspace", "--name", title, "--command", `opencode --session ${id}`, "--focus", "true",
+      ...(dir ? ["--cwd", dir] : []),
+    ],
+  },
+]
+
+function isWorkspaceTemplate(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((part) => typeof part === "string") && Boolean(value[0])
 }
 
-function openInCmuxWorkspace(api: TuiPluginApi, entry: Entry) {
+// The `workspaceCommand` option, else the built-in for the surrounding
+// terminal; read at use, never cached. An invalid option counts as unset.
+function workspaceCommand(option: unknown): WorkspaceCommand | undefined {
+  if (!isWorkspaceTemplate(option)) return WORKSPACE_BUILTINS.find((builtin) => process.env[builtin.env])?.argv
+  // One pass per argument, so placeholders inside a value stay literal.
+  return (session) => option.map((part) => part.replace(/\{(id|dir|title)\}/g, (_, key: keyof WorkspaceSession) => session[key]))
+}
+
+function openInWorkspace(api: TuiPluginApi, entry: Entry) {
   if (!SESSION_ID_PATTERN.test(entry.id)) {
     api.ui.toast({ message: "Invalid session ID", variant: "error" })
     return
   }
-  if (!inCmux()) {
-    api.ui.toast({ message: "Opening a workspace needs cmux", variant: "info" })
-    return
+  const option = api.options?.workspaceCommand
+  const command = workspaceCommand(option)
+  if (!command) return
+  // A template's {dir} must name a directory; the built-ins omit a missing one.
+  const dir = entry.dir || (isWorkspaceTemplate(option) ? api.state.path.directory : "")
+  const [program, ...args] = command({ id: entry.id, dir, title: entry.title || entry.id })
+  const failed = (error: unknown) => api.ui.toast({ message: withReason(`Could not open a workspace with ${program}`, error), variant: "error" })
+  try {
+    const child = spawn(program, args, { stdio: "ignore" })
+    child.on("error", failed)
+    child.on("exit", (code) => {
+      if (code) api.ui.toast({ message: `Could not open a workspace: ${program} exited with code ${code}`, variant: "error" })
+    })
+  } catch (error) {
+    failed(error)
   }
-  const args = ["new-workspace", "--name", entry.title || entry.id, "--command", `opencode --session ${entry.id}`, "--focus", "true"]
-  if (entry.dir) args.push("--cwd", entry.dir)
-  const child = spawn("cmux", args, { stdio: "ignore" })
-  child.on("error", (error: unknown) => api.ui.toast({ message: withReason("Could not open a cmux workspace", error), variant: "error" }))
-  child.on("exit", (code) => {
-    if (code) api.ui.toast({ message: `Could not open a cmux workspace: cmux exited with code ${code}`, variant: "error" })
-  })
 }
 
-type MenuAction = "open" | "preview" | "workspace" | "fork" | "rename" | "pin" | "archive" | "delete" | "confirm" | "cancel"
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", `'\\''`)}'`
+}
+
+function copyResumeCommand(api: TuiPluginApi, entry: Entry) {
+  if (!SESSION_ID_PATTERN.test(entry.id)) {
+    api.ui.toast({ message: "Invalid session ID", variant: "error" })
+    return
+  }
+  const resume = `opencode --session ${entry.id}`
+  const copied = api.renderer.copyToClipboard(entry.dir ? `cd ${shellQuote(entry.dir)} && ${resume}` : resume)
+  api.ui.toast(copied
+    ? { message: "Copied resume command", variant: "success" }
+    : { message: "Could not copy: the terminal does not support clipboard writes", variant: "error" })
+}
+
+type MenuAction = "open" | "preview" | "workspace" | "copy" | "fork" | "rename" | "pin" | "archive" | "delete" | "confirm" | "cancel"
 type MenuItem = { id: MenuAction; label: string }
 type MenuState = { entry: Entry; x: number; y: number; items: MenuItem[]; index: number; confirming: boolean }
 type MenuLayer = {
@@ -437,9 +487,9 @@ type ContextMenuHost = {
   // Dialogs own input in modal mode, so the picker's menu registers there.
   mode?: MenuLayer["mode"]
   registerLayer: (layer: MenuLayer) => () => void
-  actions: Record<"open" | "preview" | "workspace" | "fork" | "rename" | "pin" | "archive" | "delete", (entry: Entry) => void>
+  actions: Record<"open" | "preview" | "workspace" | "copy" | "fork" | "rename" | "pin" | "archive" | "delete", (entry: Entry) => void>
   pinned: (entry: Entry) => boolean
-  cmux: () => boolean
+  workspace: () => boolean
   blocked: () => boolean
   onChange: (state: MenuState | undefined) => void
 }
@@ -453,11 +503,13 @@ const CONTEXT_MENU_LAYER_PRIORITY = 30
 // every OpenCode bump, together with DialogHost in tests/dialog-harness.mjs.
 const CONTEXT_MENU_Z_INDEX = 3500
 
-function contextMenuItems(pinned: boolean, cmux: boolean): MenuItem[] {
+function contextMenuItems(pinned: boolean, workspace: boolean): MenuItem[] {
   return [
     { id: "open", label: "Open" },
     { id: "preview", label: "Preview transcript" },
-    ...(cmux ? [{ id: "workspace" as const, label: "Open in new cmux workspace" }] : []),
+    workspace
+      ? { id: "workspace", label: "Open in new workspace" }
+      : { id: "copy", label: "Copy resume command" },
     { id: "fork", label: "Fork" },
     { id: "rename", label: "Rename" },
     { id: "pin", label: pinned ? "Unpin" : "Pin" },
@@ -614,7 +666,7 @@ function createContextMenu(host: ContextMenuHost) {
 
   const open = (entry: Entry, x: number, y: number) => {
     if (host.blocked()) return
-    publish({ entry, x, y, items: contextMenuItems(host.pinned(entry), host.cmux()), index: 0, confirming: false })
+    publish({ entry, x, y, items: contextMenuItems(host.pinned(entry), host.workspace()), index: 0, confirming: false })
     if (dispose) return
     dispose = host.registerLayer({
       mode: host.mode ?? "base",
@@ -2420,7 +2472,8 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
     actions: {
       open: (entry) => void openSession(entry),
       preview: (entry) => preview.open(entry, search.text()),
-      workspace: (entry) => openInCmuxWorkspace(props.api, entry),
+      workspace: (entry) => openInWorkspace(props.api, entry),
+      copy: (entry) => copyResumeCommand(props.api, entry),
       fork: (entry) => void forkSession(props.api, entry),
       rename: (entry) => openRenameDialog(props.api, props.poll, entry),
       pin: (entry) => props.onTogglePin("sessions", entry.id),
@@ -2428,7 +2481,7 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
       delete: (entry) => void deleteEntry(entry),
     },
     pinned: (entry) => props.pins().sessions.includes(entry.id),
-    cmux: inCmux,
+    workspace: () => Boolean(workspaceCommand(props.api.options?.workspaceCommand)),
     blocked: () => props.api.ui.dialog.open || props.api.mode.current() !== BASE_MODE,
     onChange: setMenuState,
   })
@@ -2938,7 +2991,8 @@ function HomeSessions(props: { api: TuiPluginApi } & PinProps) {
     actions: {
       open: (entry) => props.api.route.navigate("session", { sessionID: entry.id }),
       preview: (entry) => preview.open(entry, search.text()),
-      workspace: (entry) => openInCmuxWorkspace(props.api, entry),
+      workspace: (entry) => openInWorkspace(props.api, entry),
+      copy: (entry) => copyResumeCommand(props.api, entry),
       fork: (entry) => void forkSession(props.api, entry),
       rename: (entry) => openRenameDialog(props.api, props.poll, entry),
       pin: (entry) => props.onTogglePin("sessions", entry.id),
@@ -2946,7 +3000,7 @@ function HomeSessions(props: { api: TuiPluginApi } & PinProps) {
       delete: (entry) => void deleteEntry(entry),
     },
     pinned: (entry) => props.pins().sessions.includes(entry.id),
-    cmux: inCmux,
+    workspace: () => Boolean(workspaceCommand(props.api.options?.workspaceCommand)),
     blocked: () => props.api.ui.dialog.open || props.api.mode.current() !== BASE_MODE,
     onChange: setMenuState,
   })
@@ -3260,6 +3314,13 @@ function HomeBottom(props: { api: TuiPluginApi } & PinProps) {
 }
 
 const tui: TuiPlugin = async (api) => {
+  const workspaceOption = api.options?.workspaceCommand
+  if (workspaceOption !== undefined && !isWorkspaceTemplate(workspaceOption)) {
+    api.ui.toast({
+      message: "sesh: ignoring workspaceCommand; it must be an array of strings starting with a program name",
+      variant: "warning",
+    })
+  }
   const [pins, setPins] = createSignal<Pins>(emptyPins())
   // Keep exploratory context while the plugin remains loaded; a full OpenCode
   // restart starts with a clean picker rather than an old cross-project filter.
@@ -3747,8 +3808,9 @@ const tui: TuiPlugin = async (api) => {
         },
         workspace: (entry) => {
           close()
-          openInCmuxWorkspace(api, entry)
+          openInWorkspace(api, entry)
         },
+        copy: (entry) => copyResumeCommand(api, entry),
         fork: (entry) => void forkEntry(entry),
         rename: (entry) => {
           close()
@@ -3759,7 +3821,7 @@ const tui: TuiPlugin = async (api) => {
         delete: (entry) => void deleteEntry(entry),
       },
       pinned: (entry) => pins().sessions.includes(entry.id),
-      cmux: inCmux,
+      workspace: () => Boolean(workspaceCommand(api.options?.workspaceCommand)),
       blocked: () => false,
       onChange: setMenuState,
     })
@@ -4669,6 +4731,9 @@ function createApi(ctx: Plugin.Context) {
   let currentTheme: ReturnType<typeof adaptTheme>
   const slotDisposers: Array<() => void> = []
   return {
+    get options(): Plugin.Context["options"] {
+      return ctx.options
+    },
     dispose() {
       for (const dispose of slotDisposers.splice(0)) dispose()
     },
@@ -4763,6 +4828,9 @@ function createApi(ctx: Plugin.Context) {
       },
       get keyInput() {
         return ctx.renderer.keyInput
+      },
+      copyToClipboard(text: string): boolean {
+        return ctx.renderer.copyToClipboardOSC52(text)
       },
       get nativeSession() {
         return (ctx.renderer as any)?.nativeSession

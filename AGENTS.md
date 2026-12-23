@@ -17,8 +17,9 @@ territory: read this first, then the specific file you need.
    SQLite store (the native `opencode session list` is project-scoped).
 
 No iTerm2, no AppleScript, no panes, no window management — **never add any.**
-The one exception is the TUI's right-click workspace action, which shells out to
-`cmux new-workspace` when running inside cmux.
+The one exception is the TUI's right-click workspace action, which runs one
+command: the `workspaceCommand` plugin option, else the Herdr or cmux built-in
+(`WORKSPACE_BUILTINS`).
 opencode has no persistent-sidebar API, so the TUI uses `sidebar_content` and
 `home_bottom` slot sections plus an xlarge modal picker; the terminal UI is fullscreen fzf.
 
@@ -224,8 +225,9 @@ when opencode exits, the picker reopens with the query preserved.
   stays neutral (polled periodically); Option-P previews
   a row and option+d deletes one (armed, then confirmed). Right-clicking a
   sidebar, home or picker row opens one shared action context menu
-  (`createContextMenu` + `ContextMenuOverlay`: open, preview, cmux workspace
-  only when `inCmux()` — `CMUX_WORKSPACE_ID` — fork, rename, pin/unpin, archive, delete). Rename
+  (`createContextMenu` + `ContextMenuOverlay`: open, preview, "Open in new
+  workspace" when `workspaceCommand()` resolves (option, then `HC_TERMINAL_ID`,
+  then `CMUX_WORKSPACE_ID`) and "Copy resume command" otherwise, fork, rename, pin/unpin, archive, delete). Rename
   (`openRenameDialog`, shared; an inline slot input gets no focus) refuses blank
   titles and reopens the picker it came from; `poll.rename` updates the lists at
   once. Archive drops the row only after the server confirms; the TUI has no

@@ -5,7 +5,7 @@
 // functions are extracted and evaluated with stubbed client/readFile.
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import { readFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs"
 import * as fs from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
@@ -49,7 +49,7 @@ function loadDataLayer(readExtraction = async () => { throw new Error("no local 
     "setTimeout",
     "setInterval", "clearInterval", "POLL_MS", "existsSync", "spawnSync", "spawn", "stringWidth",
     `${js}
-    return { fetchEntries, buildSearchIndex, buildSearchIndexRemote, createSessionPoll, resolveDbPath, openInCmuxWorkspace, inCmux, errorReason, withReason, fitDir, contextMenuWindow, SESSION_PAGE_LIMIT, SESSION_MAX, REMOTE_CONCURRENCY, TRANSCRIPT_BATCH, newestFirst, sidebarMarker, parseSearchQuery, titleHighlightQuery, dirMatches, cutoffLabel, previewFromMatch, queryTranscriptMessages, transcriptMatchExcerpt, filterPickerEntries, queryWaitingDetails, createDbClient, DB_WORKER_SOURCE, costRowsQuery, contextMenuItems, contextMenuBox, createContextMenu, TRANSCRIPT_BATCH_BYTES, transcriptCache, clearTranscriptCache, homeDirLabels, queryRunningIds, createRunningState, isWorkingHere }`,
+    return { fetchEntries, buildSearchIndex, buildSearchIndexRemote, createSessionPoll, resolveDbPath, openInWorkspace, workspaceCommand, copyResumeCommand, errorReason, withReason, fitDir, contextMenuWindow, SESSION_PAGE_LIMIT, SESSION_MAX, REMOTE_CONCURRENCY, TRANSCRIPT_BATCH, newestFirst, sidebarMarker, parseSearchQuery, titleHighlightQuery, dirMatches, cutoffLabel, previewFromMatch, queryTranscriptMessages, transcriptMatchExcerpt, filterPickerEntries, queryWaitingDetails, createDbClient, DB_WORKER_SOURCE, costRowsQuery, contextMenuItems, contextMenuBox, createContextMenu, TRANSCRIPT_BATCH_BYTES, transcriptCache, clearTranscriptCache, homeDirLabels, queryRunningIds, createRunningState, isWorkingHere }`,
   )
   return factory(
     readExtraction,
@@ -919,9 +919,9 @@ function makeApi(sessions, { latency = 0 } = {}) {
       assert.ok(start >= 0 && start + size <= 6)
     }
   }
-  assert.deepEqual(labels(contextMenuItems(false, false)), ["Open", "Preview transcript", "Fork", "Rename", "Pin", "Archive", "Delete"])
+  assert.deepEqual(labels(contextMenuItems(false, false)), ["Open", "Preview transcript", "Copy resume command", "Fork", "Rename", "Pin", "Archive", "Delete"])
   assert.deepEqual(labels(contextMenuItems(true, true)), [
-    "Open", "Preview transcript", "Open in new cmux workspace", "Fork", "Rename", "Unpin", "Archive", "Delete",
+    "Open", "Preview transcript", "Open in new workspace", "Fork", "Rename", "Unpin", "Archive", "Delete",
   ])
 
   const box = (x, y, width, height, cols = 80, rows = 24) => contextMenuBox({ x, y, width, height }, cols, rows)
@@ -938,14 +938,14 @@ function makeApi(sessions, { latency = 0 } = {}) {
   assert.deepEqual(bounded(10, 7, 20, 9, { top: 6, bottom: 12 }), { left: 10, top: 6, width: 20, height: 6 })
 
   const entry = { id: "ses_menu", title: "Menu", dir: "/p", group: "p", updated: 1 }
-  const harness = ({ pinned = false, cmux = false } = {}) => {
+  const harness = ({ pinned = false, workspace = false } = {}) => {
     const block = { on: false }
     const layers = new Set()
     const calls = []
     const states = []
     let registered = 0
     const actions = Object.fromEntries(
-      ["open", "preview", "fork", "rename", "pin", "archive", "workspace", "delete"].map((name) => [name, (e) => calls.push([name, e.id])]),
+      ["open", "preview", "fork", "rename", "pin", "archive", "workspace", "copy", "delete"].map((name) => [name, (e) => calls.push([name, e.id])]),
     )
     const menu = createContextMenu({
       registerLayer: (layer) => {
@@ -955,7 +955,7 @@ function makeApi(sessions, { latency = 0 } = {}) {
       },
       actions,
       pinned: () => pinned,
-      cmux: () => cmux,
+      workspace: () => workspace,
       blocked: () => block.on,
       onChange: (state) => states.push(state),
     })
@@ -975,7 +975,7 @@ function makeApi(sessions, { latency = 0 } = {}) {
     assert.deepEqual([h.menu.current().x, h.menu.current().y, h.menu.current().index], [12, 4, 0])
     h.press("down")
     h.press("down")
-    assert.equal(h.menu.current().items[h.menu.current().index].id, "fork")
+    assert.equal(h.menu.current().items[h.menu.current().index].id, "copy")
     h.press("up")
     assert.equal(h.menu.current().items[h.menu.current().index].id, "preview")
     h.press("up")
@@ -1009,7 +1009,7 @@ function makeApi(sessions, { latency = 0 } = {}) {
   }
 
   {
-    const h = harness({ pinned: true, cmux: true })
+    const h = harness({ pinned: true, workspace: true })
     h.menu.open(entry, 1, 1)
     h.menu.select(2)
     assert.equal(h.menu.current().index, 2)
@@ -1079,7 +1079,7 @@ function makeApi(sessions, { latency = 0 } = {}) {
   {
     const h = harness()
     h.menu.open(entry, 1, 1)
-    h.menu.select(6)
+    h.menu.select(7)
     h.menu.activate()
     assert.equal(h.menu.current().confirming, true)
     assert.deepEqual(h.calls, [], "delete waits for confirmation")
@@ -1090,14 +1090,14 @@ function makeApi(sessions, { latency = 0 } = {}) {
     assert.equal(h.layers.size, 0)
 
     h.menu.open(entry, 1, 1)
-    h.menu.select(6)
+    h.menu.select(7)
     h.menu.activate()
     h.press("escape")
     assert.deepEqual(h.calls, [])
     assert.equal(h.layers.size, 0)
 
     h.menu.open(entry, 1, 1)
-    h.menu.select(6)
+    h.menu.select(7)
     h.menu.activate()
     h.press("up")
     h.press("enter")
@@ -1121,7 +1121,7 @@ function makeApi(sessions, { latency = 0 } = {}) {
     /onMouseDown=\{\(event: \{ button\?: number; stopPropagation: \(\) => void \}\) => \{\s*event\.stopPropagation\(\)\s*if \(event\.button === RIGHT_BUTTON\) return\s*toggleGroup\(row\.dir\)/,
     "right-clicking a group header must not collapse the group",
   )
-  assert.doesNotMatch(sidebar, /openInCmuxWorkspace\(props\.api, row\.entry\)/)
+  assert.doesNotMatch(sidebar, /openInWorkspace\(props\.api, row\.entry\)/)
   assert.match(sidebar, /const onRootMouseDown = \(\) => \{\s+menu\.close\(\)/)
   assert.match(sidebar, /preview\.closeIfOpen\(\)/, "one outside press must close an open preview")
   assert.match(overlay, /<Portal\s+mount=/)
@@ -1235,7 +1235,7 @@ function makeApi(sessions, { latency = 0 } = {}) {
   assert.match(data.transcriptMatchExcerpt(index.get(entry.id), entry, "readme"), /README\.md/)
   assert.deepEqual(data.filterPickerEntries([entry], { query: "GITHUB" }, index, new Set(), []), [entry])
   const toasts = []
-  data.openInCmuxWorkspace({ ui: { toast: (value) => toasts.push(value) } }, { ...entry, id: "ses_bad;touch injected" })
+  data.openInWorkspace({ ui: { toast: (value) => toasts.push(value) } }, { ...entry, id: "ses_bad;touch injected" })
   assert.equal(toasts[0].message, "Invalid session ID")
 }
 
@@ -1309,25 +1309,123 @@ function makeApi(sessions, { latency = 0 } = {}) {
   assert.ok(errorReason("x".repeat(500)).length <= 80)
 }
 
-// cmux is detected from CMUX_WORKSPACE_ID at use time: without it, the
-// workspace action explains itself instead of failing silently.
+// The adapter passes through the plugin options and the renderer's clipboard.
 {
-  const api = (toasts) => ({ ui: { toast: (value) => toasts.push(value) } })
-  const entry = { id: "ses_ok123", title: "T", dir: "/p" }
-  const without = loadDataLayer(undefined, { env: { CMUX_WORKSPACE_ID: undefined } })
-  assert.equal(without.inCmux(), false)
-  const toasts = []
-  without.openInCmuxWorkspace(api(toasts), entry)
-  assert.deepEqual(toasts.map((toast) => toast.message), ["Opening a workspace needs cmux"])
+  const written = []
+  const options = { workspaceCommand: ["x"] }
+  const api = loadAdapter({ options, renderer: { copyToClipboardOSC52(text) { written.push(text); return false } } })
+  assert.equal(api.options, options)
+  assert.equal(api.renderer.copyToClipboard("text"), false)
+  assert.deepEqual(written, ["text"])
+}
 
-  const spawned = []
-  const child = { on() {} }
-  const within = loadDataLayer(undefined, { env: { CMUX_WORKSPACE_ID: "workspace:1" }, spawn: (...args) => { spawned.push(args); return child } })
-  assert.equal(within.inCmux(), true)
-  within.openInCmuxWorkspace(api(toasts), entry)
-  assert.equal(spawned.length, 1)
-  assert.equal(spawned[0][0], "cmux")
-  assert.ok(spawned[0][1].includes("opencode --session ses_ok123"))
+// Workspace commands: the option, then Herdr, then cmux, resolved at use time.
+{
+  const entry = { id: "ses_ok123", title: "T", dir: "/p" }
+  const template = ["tmux", "new-window", "-c", "{dir}", "-n", "{title}", "opencode", "--session", "{id}"]
+  const open = ({ env = {}, option, target = entry, spawn } = {}) => {
+    const spawned = []
+    const toasts = []
+    const handlers = {}
+    const data = loadDataLayer(undefined, { env, spawn: spawn ?? ((...args) => {
+      spawned.push(args)
+      return { on(event, handler) { handlers[event] = handler } }
+    }) })
+    data.openInWorkspace({
+      options: { workspaceCommand: option },
+      state: { path: { directory: "/tui cwd" } },
+      ui: { toast: (value) => toasts.push(value) },
+    }, target)
+    return { spawned, toasts, handlers, data, argv: spawned.map(([program, args]) => [program, ...args]) }
+  }
+  const herdr = { HC_TERMINAL_ID: "t1" }
+  const cmux = { CMUX_WORKSPACE_ID: "workspace:1" }
+  const cmuxArgv = ["cmux", "new-workspace", "--name", "T", "--command", "opencode --session ses_ok123", "--focus", "true", "--cwd", "/p"]
+  const herdrArgv = ["herdr-app", "do", "space.new", '{"name":"T","folder":"/p","argv":["opencode","--session","ses_ok123"]}']
+
+  assert.equal(open().data.workspaceCommand(undefined), undefined)
+  assert.deepEqual(open().argv, [])
+  assert.deepEqual(open({ env: cmux }).argv, [cmuxArgv])
+  assert.deepEqual(open({ env: herdr }).argv, [herdrArgv])
+  assert.deepEqual(open({ env: { ...cmux, ...herdr } }).argv, [herdrArgv], "Herdr wins over inherited cmux variables")
+  assert.deepEqual(open({ env: { ...cmux, ...herdr }, option: template }).argv, [
+    ["tmux", "new-window", "-c", "/p", "-n", "T", "opencode", "--session", "ses_ok123"],
+  ])
+  assert.deepEqual(open({ env: cmux }).spawned[0][2], { stdio: "ignore" }, "no shell")
+  for (const option of [[], [""], "tmux {id}", ["tmux", 1], { 0: "tmux" }, null]) {
+    assert.deepEqual(open({ env: cmux, option }).argv, [cmuxArgv], JSON.stringify(option))
+    assert.deepEqual(open({ option }).argv, [], JSON.stringify(option))
+  }
+
+  const title = 'a "b" \\ $(touch x); {dir} {id} $& \n end'
+  const dir = "/it's a {title} $(dir);"
+  const hostile = { ...entry, title, dir }
+  assert.deepEqual(open({ option: ["x", "{title}|{dir}|{id}", "{title}", "{other}"], target: hostile }).argv, [
+    ["x", `${title}|${dir}|ses_ok123`, title, "{other}"],
+  ])
+  assert.deepEqual(JSON.parse(open({ env: herdr, target: hostile }).argv[0][3]), {
+    name: title, folder: dir, argv: ["opencode", "--session", "ses_ok123"],
+  })
+  assert.deepEqual(open({ env: cmux, target: hostile }).argv[0], [
+    "cmux", "new-workspace", "--name", title, "--command", "opencode --session ses_ok123", "--focus", "true", "--cwd", dir,
+  ])
+
+  const bare = { ...entry, title: "", dir: "" }
+  assert.deepEqual(open({ env: cmux, target: bare }).argv[0], [
+    "cmux", "new-workspace", "--name", "ses_ok123", "--command", "opencode --session ses_ok123", "--focus", "true",
+  ])
+  assert.deepEqual(JSON.parse(open({ env: herdr, target: bare }).argv[0][3]), {
+    name: "ses_ok123", argv: ["opencode", "--session", "ses_ok123"],
+  })
+  assert.deepEqual(open({ option: ["x", "{dir}", "{title}"], target: bare }).argv, [["x", "/tui cwd", "ses_ok123"]])
+
+  const invalid = open({ env: herdr, option: template, target: { ...entry, id: "ses_bad;touch injected" } })
+  assert.deepEqual(invalid.argv, [])
+  assert.deepEqual(invalid.toasts, [{ message: "Invalid session ID", variant: "error" }])
+
+  const run = open({ env: herdr })
+  run.handlers.exit(0)
+  run.handlers.exit(null)
+  assert.deepEqual(run.toasts, [])
+  run.handlers.exit(1)
+  run.handlers.error(new Error("spawn herdr-app ENOENT"))
+  assert.deepEqual(run.toasts.map((toast) => toast.message), [
+    "Could not open a workspace: herdr-app exited with code 1",
+    "Could not open a workspace with herdr-app: spawn herdr-app ENOENT",
+  ])
+  const thrown = open({ option: ["x"], spawn: () => { throw new Error("bad argument") } })
+  assert.deepEqual(thrown.toasts, [{ message: "Could not open a workspace with x: bad argument", variant: "error" }])
+}
+
+// The copied command is safe to paste into a POSIX shell.
+{
+  const { copyResumeCommand } = loadDataLayer()
+  const copy = (entry, copied = true) => {
+    const texts = []
+    const toasts = []
+    copyResumeCommand({
+      renderer: { copyToClipboard: (text) => { texts.push(text); return copied } },
+      ui: { toast: (value) => toasts.push(value) },
+    }, entry)
+    return { texts, toasts }
+  }
+  assert.deepEqual(copy({ id: "ses_ok123", dir: "/it's here" }), {
+    texts: ["cd '/it'\\''s here' && opencode --session ses_ok123"],
+    toasts: [{ message: "Copied resume command", variant: "success" }],
+  })
+  assert.deepEqual(copy({ id: "ses_ok123", dir: "" }).texts, ["opencode --session ses_ok123"])
+  assert.equal(copy({ id: "ses_ok123", dir: "/p" }, false).toasts[0].variant, "error")
+  assert.deepEqual(copy({ id: "ses_bad;x", dir: "/p" }), { texts: [], toasts: [{ message: "Invalid session ID", variant: "error" }] })
+
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "sesh-copy-")))
+  try {
+    const dir = join(base, "a 'b' \"c\" $(touch pwned); `id` {dir}\nend")
+    mkdirSync(dir)
+    const [text] = copy({ id: "ses_ok123", dir }).texts
+    const result = spawnSync("sh", ["-c", `opencode() { printf '%s|%s' "$PWD" "$*"; }\n${text}`], { cwd: base, encoding: "utf8" })
+    assert.equal(result.stdout, `${dir}|--session ses_ok123`, result.stderr)
+    assert.deepEqual(readdirSync(base).length, 1, "nothing in the directory name was executed")
+  } finally { rmSync(base, { recursive: true, force: true }) }
 }
 
 // Local extraction returns text only, equals the old JSON.parse extraction, and

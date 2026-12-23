@@ -2,7 +2,10 @@
 
 Optional glue for running sesh inside [cmux](https://cmux.dev). Nothing here is
 bundled into the picker: these recipes are caller-side. The only place sesh
-calls cmux is the TUI's right-click action, which runs `cmux new-workspace`.
+calls cmux is the TUI's right-click **Open in new workspace** action, which runs
+`cmux new-workspace` unless a
+[workspace command](../../README.md#workspace-command) with higher precedence
+applies.
 
 ## Command palette + shortcuts
 

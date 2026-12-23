@@ -236,7 +236,8 @@ for (const [width, height] of [[44, 14], [80, 24]]) {
           seen += harness.setup.captureCharFrame()
         }
         for (const label of ["Open", "Preview transcript", "Fork", "Rename", "Pin", "Archive", "Delete"]) assert.ok(seen.includes(label), `missing ${label}\n${frame}`)
-        assert.equal(frame.includes("Open in new cmux workspace"), cmux, frame)
+        assert.equal(frame.includes("Open in new workspace"), cmux, frame)
+        assert.equal(frame.includes("Copy resume command"), !cmux, frame)
         for (const kept of ["Sessions (12)", "Search title", "Project: all"]) {
           assert.ok(frame.includes(kept), `the menu must not cover ${kept}\n${frame}`)
         }
@@ -267,7 +268,7 @@ await check("picker menu workspace item runs cmux only inside cmux, through the 
   } finally { harness.close() }
 })
 
-await check("without cmux the workspace action is absent and nothing is spawned", async () => {
+await check("without a workspace command the menu copies the resume command and spawns nothing", async () => {
   const harness = await createHarness({ width: 80, height: 24, sessions, source })
   harness.setCmux(false)
   try {
@@ -280,6 +281,55 @@ await check("without cmux the workspace action is absent and nothing is spawned"
     harness.press("enter")
     await harness.setup.flush()
     assert.equal(harness.spawns.length, 0)
+    assert.deepEqual(harness.copies, ["cd '/work/project' && opencode --session ses_dlg2"])
+    assert.deepEqual(harness.toasts.at(-1), { message: "Copied resume command", variant: "success" })
+  } finally { harness.close() }
+})
+
+await check("a failed clipboard write is reported, not claimed as success", async () => {
+  const harness = await createHarness({ width: 80, height: 24, sessions, source })
+  harness.copyResult = false
+  try {
+    const at = rowAt(await harness.show(await harness.command("sesh"), 78), "Session number 2")
+    await harness.setup.mockMouse.click(at.x, at.y, 2)
+    await harness.setup.flush()
+    harness.press("down")
+    harness.press("down")
+    harness.press("enter")
+    await harness.setup.flush()
+    assert.equal(harness.toasts.at(-1).variant, "error")
+    assert.ok(!harness.toasts.some((toast) => toast.message === "Copied resume command"))
+  } finally { harness.close() }
+})
+
+await check("an invalid workspaceCommand warns at startup and counts as unset", async () => {
+  const harness = await createHarness({ width: 80, height: 24, sessions, source, options: { workspaceCommand: "tmux" } })
+  try {
+    assert.deepEqual(harness.toasts.map((toast) => toast.variant), ["warning"])
+    assert.match(harness.toasts[0].message, /ignoring workspaceCommand/)
+    const at = rowAt(await harness.show(await harness.command("sesh"), 78), "Session number 2")
+    await harness.setup.mockMouse.click(at.x, at.y, 2)
+    await harness.setup.flush()
+    assert.match(harness.setup.captureCharFrame(), /Copy resume command/)
+  } finally { harness.close() }
+})
+
+await check("the workspaceCommand option offers the workspace action in any terminal", async () => {
+  const harness = await createHarness({ width: 80, height: 24, sessions, source })
+  harness.api.options.workspaceCommand = ["tmux", "new-window", "-c", "{dir}", "opencode", "--session", "{id}"]
+  try {
+    const at = rowAt(await harness.show(await harness.command("sesh"), 78), "Session number 2")
+    await harness.setup.mockMouse.click(at.x, at.y, 2)
+    await harness.setup.flush()
+    const frame = harness.setup.captureCharFrame()
+    assert.ok(frame.includes("Open in new workspace") && !frame.includes("Copy resume command"), frame)
+    harness.press("down")
+    harness.press("down")
+    harness.press("enter")
+    await harness.setup.flush()
+    assert.deepEqual(harness.spawns.map(([program, args]) => [program, args]), [
+      ["tmux", ["new-window", "-c", "/work/project", "opencode", "--session", "ses_dlg2"]],
+    ])
   } finally { harness.close() }
 })
 
@@ -1107,7 +1157,7 @@ for (const view of ["home", "sidebar", "picker"]) {
         if (key === "alt+d") harness.press(key)
         await harness.setup.flush()
         assert.deepEqual(deleted, [], "the old session must not be deleted")
-        for (let i = 0; i < 6; i++) harness.press("down")
+        for (let i = 0; i < 7; i++) harness.press("down")
         harness.press("enter")
         await harness.setup.flush()
         assert.match(harness.setup.captureCharFrame(), /Confirm delete/)

@@ -11,9 +11,9 @@ import { createTestRenderer } from "@opentui/core/testing"
 import { registerCommaBindings } from "@opentui/keymap/addons"
 import { createDefaultOpenTuiKeymap } from "@opentui/keymap/opentui"
 import { render } from "@opentui/solid"
-import { resolvePanelImport, stripCmuxEnv } from "./dialog-harness.mjs"
+import { resolvePanelImport, stripWorkspaceEnv } from "./dialog-harness.mjs"
 
-stripCmuxEnv()
+stripWorkspaceEnv()
 
 const source = readFileSync(new URL("../tui-plugins/sesh-panel/tui.tsx", import.meta.url), "utf8")
 // Compile exactly as the published panel, but expose a test-only fixture. No
