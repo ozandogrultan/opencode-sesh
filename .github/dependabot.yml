@@ -8,15 +8,18 @@ updates:
     cooldown:
       default-days: 3
     ignore:
-      # @opentui/keymap pins an exact solid-js peer, so it can only move in
-      # lockstep with OpenTUI (bump it in the opentui group instead).
+      # OpenTUI must accept the version OpenCode bundles, so bump it by hand.
+      # Listing update types keeps security updates enabled.
+      - dependency-name: "@opentui/*"
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
+          - version-update:semver-patch
+      # solid-js moves in lockstep with OpenTUI.
       - dependency-name: solid-js
       - dependency-name: "@babel/*"
         update-types: ["version-update:semver-major"]
     groups:
-      opentui:
-        patterns:
-          - "@opentui/*"
       opencode:
         patterns:
           - "@opencode/*"
