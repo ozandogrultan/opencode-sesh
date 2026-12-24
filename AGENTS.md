@@ -411,7 +411,8 @@ clear a dialog (`forkEntry` checks `alive`).
   the outside-click release cannot undo them.
   OpenCode puts the sidebar in its own scrollbox, so keyboard movement and arming
   a delete ask every scrollable ancestor to reveal the row (`revealRow`); hover
-  never scrolls.
+  never scrolls. An armed row that a refresh moves is scrolled back into view,
+  and one that leaves the list is disarmed.
   Cursor state is derived from `itemRows()`, so hover and cursor resolve to the
   same row. The section lists every session with no row cap
   (`tests/tui.mjs` asserts the cap stays out); overflow scrolls inside the
@@ -429,7 +430,10 @@ clear a dialog (`forkEntry` checks `alive`).
   the second (or `y`, or Enter) commits the armed row
   wherever the pointer or cursor is, and `n`/Esc (or a timeout)
   cancels. Moving the pointer must never disarm: edge-hover flicker ate the
-  confirm before `confirmArmed` landed. The `y`/`n` layer is registered *only
+  confirm before `confirmArmed` landed. In the sidebar, keyboard movement does
+  disarm, and `confirmArmed` deletes only when the last frame drew the prompt
+  (`promptDrawn`): it scrolls to a row that is off screen (`isOnScreen`) and waits
+  for another confirm. The `y`/`n` layer is registered *only
   while armed*, so it can never shadow the search box's typing.
 - **Picker `ctrl+g` is project scope**, not close (parity with the fzf picker's
   `Ctrl-G`); Esc is the only close key. `ctrl+f` forks through

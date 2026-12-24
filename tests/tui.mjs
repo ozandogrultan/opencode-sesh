@@ -1115,7 +1115,7 @@ function makeApi(sessions, { latency = 0 } = {}) {
   assert.match(sidebar, /const menuView = createMenuView\(props\.api, menuState\)/)
   assert.match(sidebar, /<ContextMenuOverlay api=\{props\.api\} menu=\{menu\} view=\{menuView\} \/>/)
   assert.match(sidebar, /fork: \(entry\) => void forkSession\(props\.api, entry\)/)
-  assert.match(sidebar, /event\.button === RIGHT_BUTTON[\s\S]{0,120}menu\.open\(row\.entry, event\.x, event\.y\)/)
+  assert.match(sidebar, /event\.button === RIGHT_BUTTON[\s\S]{0,160}menu\.open\(row\.entry, event\.x, event\.y\)/)
   assert.match(
     sidebar,
     /onMouseDown=\{\(event: \{ button\?: number; stopPropagation: \(\) => void \}\) => \{\s*event\.stopPropagation\(\)\s*if \(event\.button === RIGHT_BUTTON\) return\s*toggleGroup\(row\.dir\)/,

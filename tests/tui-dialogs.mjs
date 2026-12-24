@@ -1093,6 +1093,179 @@ for (const hosted of [false, true]) {
   })
 }
 
+for (const sidebarGrouping of ["directory", "none"]) {
+  for (const hosted of [false, true]) {
+    await check(`an armed delete never leaves the screen (${sidebarGrouping}, ${hosted ? "host" : "own"} scrollbox)`, async () => {
+      const many = Array.from({ length: 82 }, (_, index) => session(index, `Title ${index} end`))
+      const harness = await createHarness({ width: 37, height: 21, source, sessions: many, options: { sidebarGrouping } })
+      const settled = async () => { await settle(30); for (let i = 0; i < 4; i++) await harness.setup.flush(); return harness.setup.captureCharFrame() }
+      const arm = async () => {
+        const row = rowAt(harness.setup.captureCharFrame(), "Title 1 end")
+        await harness.setup.mockMouse.moveTo(row.x + 1, row.y)
+        await harness.setup.mockMouse.moveTo(row.x, row.y)
+        await settled()
+        harness.press("alt+d")
+        assert.match(await settled(), /Title 1 end.*option\+d again/)
+      }
+      try {
+        await harness.sidebar(undefined, hosted)
+        await arm()
+        harness.republish((list) => list.map((entry) => entry.id === "ses_dlg1" ? { ...entry, updated: 1 } : entry))
+        const moved = await settled()
+        assert.match(moved, /Title 1 end.*option\+d again/, "a poll that moves the row scrolls to it\n" + moved)
+        harness.republish((list) => list.filter((entry) => entry.id !== "ses_dlg1"))
+        assert.doesNotMatch(await settled(), /option\+d again/)
+        assert.throws(() => harness.press("y"), /No binding/, "a removed row disarms")
+      } finally { harness.close() }
+    })
+  }
+}
+
+for (const sidebarGrouping of ["directory", "none"]) {
+  for (const hosted of [false, true]) {
+    await check(`an unseen sidebar delete is never confirmed (${sidebarGrouping}, ${hosted ? "host" : "own"} scrollbox)`, async () => {
+      const many = Array.from({ length: 82 }, (_, index) => session(index, `Title ${index} end`))
+      const harness = await createHarness({ width: 37, height: 21, source, sessions: many, options: { sidebarGrouping } })
+      const settled = async () => { await settle(30); for (let i = 0; i < 4; i++) await harness.setup.flush(); return harness.setup.captureCharFrame() }
+      const scrollAway = async () => {
+        for (let i = 0; i < 12; i++) await harness.setup.mockMouse.scroll(5, 10, "down")
+        const frame = await settled()
+        assert.doesNotMatch(frame, /option\+d again/, "the armed row must be out of view\n" + frame)
+        return frame
+      }
+      try {
+        const heading = rowAt(await harness.sidebar(undefined, hosted), "Sessions (82)")
+        await harness.setup.mockMouse.click(heading.x, heading.y)
+        await settled()
+        harness.press("home")
+        harness.press("alt+d")
+        assert.match(await settled(), /Title 0 end.*option\+d again/)
+        harness.press("end")
+        await settled()
+        harness.press("enter")
+        await settled()
+        assert.deepEqual(harness.forgotten, [], "Enter after End must not delete")
+        assert.deepEqual(harness.navigations.at(-1), ["session", { sessionID: "ses_dlg81" }])
+
+        // Opening released keyboard navigation: arm again through hover.
+        for (let i = 0; i < 200; i++) await harness.setup.mockMouse.scroll(5, 10, "up")
+        const row = rowAt(await settled(), "Title 0 end")
+        await harness.setup.mockMouse.moveTo(row.x + 1, row.y)
+        await harness.setup.mockMouse.moveTo(row.x, row.y)
+        await settled()
+        harness.press("alt+d")
+        await settled()
+        const away = await scrollAway()
+        harness.republish((list) => list.map((entry) => ({ ...entry })))
+        assert.equal(await settled(), away, "an unchanged refresh keeps the scroll position")
+        for (const key of ["y", "enter", "alt+d"]) {
+          harness.press(key)
+          harness.press(key) // before the next frame
+          const shown = await settled()
+          assert.match(shown, /Title 0 end.*option\+d again/, `${key} shows the session first\n${shown}`)
+          assert.deepEqual(harness.forgotten, [], key)
+          await scrollAway()
+        }
+        harness.press("y")
+        await settled()
+        harness.press("y")
+        await settled()
+        assert.deepEqual(harness.forgotten, ["ses_dlg0"], "a visible session is deleted")
+      } finally { harness.close() }
+    })
+  }
+}
+
+await check("a sidebar delete clipped by the terminal edge is not confirmed", async () => {
+  const many = Array.from({ length: 82 }, (_, index) => session(index, `Title ${index} end`))
+  const harness = await createHarness({ width: 37, height: 21, source, sessions: many })
+  const settled = async () => { await settle(30); for (let i = 0; i < 4; i++) await harness.setup.flush(); return harness.setup.captureCharFrame() }
+  try {
+    const heading = rowAt(await harness.sidebar(), "Sessions (82)")
+    await harness.setup.mockMouse.click(heading.x, heading.y)
+    await settled()
+    harness.press("end")
+    harness.press("alt+d")
+    assert.match(await settled(), /option\+d again/)
+    // The sidebar keeps its 21 rows, so the armed one falls below the edge.
+    harness.setup.resize(37, 8)
+    assert.doesNotMatch(await settled(), /option\+d again/)
+    harness.press("y")
+    await settled()
+    assert.deepEqual(harness.forgotten, [])
+  } finally { harness.close() }
+})
+
+for (const hosted of [false, true]) {
+  await check(`the sidebar menu closes when its session leaves the screen (${hosted ? "host" : "own"} scrollbox)`, async () => {
+    const many = Array.from({ length: 82 }, (_, index) => session(index, `Title ${index} end`))
+    const harness = await createHarness({ width: 37, height: 21, source, sessions: many })
+    const settled = async () => { await settle(30); for (let i = 0; i < 4; i++) await harness.setup.flush(); return harness.setup.captureCharFrame() }
+    try {
+      const row = rowAt(await harness.sidebar(undefined, hosted), "Title 1 end")
+      await harness.setup.mockMouse.click(row.x, row.y, 2)
+      assert.match(await settled(), /Rename/)
+      harness.republish((list) => list.map((entry) => ({ ...entry })))
+      assert.match(await settled(), /Rename/, "an unchanged refresh keeps the menu")
+      harness.republish((list) => list.map((entry) => entry.id === "ses_dlg1" ? { ...entry, updated: 1 } : entry))
+      assert.doesNotMatch(await settled(), /Rename/)
+    } finally { harness.close() }
+  })
+}
+
+for (const hosted of [false, true]) {
+  await check(`right-clicking a partly visible sidebar session keeps its menu open (${hosted ? "host" : "own"} scrollbox)`, async () => {
+    const many = Array.from({ length: 82 }, (_, index) => session(index, `Title ${index} end`))
+    const harness = await createHarness({ width: 37, height: 21, source, sessions: many, options: { sidebarGrouping: "none" } })
+    const settled = async () => { await settle(30); for (let i = 0; i < 4; i++) await harness.setup.flush(); return harness.setup.captureCharFrame() }
+    // A directory line whose title line is scrolled out above it.
+    const clipped = (frame) => {
+      const lines = frame.split("\n")
+      const y = lines.findIndex((line) => /project/.test(line))
+      return y >= 0 && !/Title/.test(lines[y - 1] ?? "") ? { x: lines[y].indexOf("project"), y } : undefined
+    }
+    try {
+      await harness.sidebar(undefined, hosted)
+      let row
+      for (let i = 0; i < 40 && !row; i++) {
+        await harness.setup.mockMouse.scroll(5, 10, "down")
+        row = clipped(await settled())
+      }
+      assert.ok(row, "a row must be partly visible")
+      await harness.setup.mockMouse.click(row.x, row.y, 2)
+      const frame = await settled()
+      assert.match(frame, /Rename/, frame)
+    } finally { harness.close() }
+  })
+}
+
+await check("collapsing a directory cancels a delete armed inside it", async () => {
+  const harness = await createHarness({ width: 37, height: 21, source, sessions: [session(0, "Title 0 end")] })
+  const settled = async () => { await settle(30); for (let i = 0; i < 4; i++) await harness.setup.flush(); return harness.setup.captureCharFrame() }
+  try {
+    const row = rowAt(await harness.sidebar(), "Title 0 end")
+    await harness.setup.mockMouse.moveTo(row.x, row.y)
+    await settled()
+    harness.press("alt+d")
+    const armed = await settled()
+    assert.match(armed, /option\+d again/)
+    const group = rowAt(armed, "▾ /work/project")
+    await harness.setup.mockMouse.click(group.x, group.y)
+    await settled()
+    assert.throws(() => harness.press("y"), /No binding/)
+    assert.deepEqual(harness.forgotten, [])
+  } finally { harness.close() }
+})
+
+await check("grouped sidebar truncates wide directory headings by terminal cells", async () => {
+  const label = "e\u0301".repeat(20)
+  const harness = await createHarness({ width: 42, height: 12, source, sessions: [session(0, "Title", `/${label}`)] })
+  try {
+    const frame = await harness.sidebar()
+    assert.ok(frame.includes(label), "20 combined characters fit whole\n" + frame)
+  } finally { harness.close() }
+})
+
 await check("flat sidebar ends wide titles and directories with an ellipsis", async () => {
   const harness = await createHarness({ width: 37, height: 12, source, options: { sidebarGrouping: "none" },
     sessions: [session(0, "会話".repeat(20), `/work/${"資料".repeat(20)}`)] })
@@ -1510,6 +1683,7 @@ for (const view of ["home", "sidebar", "picker"]) {
         return result
       }
       harness.press("alt+d")
+      await harness.setup.flush()
       harness.press("alt+d")
       await settle(150)
       await harness.setup.flush()
