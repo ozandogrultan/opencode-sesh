@@ -3,7 +3,7 @@
 // with a mock host: layout regressions on small terminals cannot be caught by
 // the data-layer tests. An optional argument points at another tui.tsx.
 import assert from "node:assert/strict"
-import { existsSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { writeFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import stringWidth from "string-width"
@@ -766,11 +766,6 @@ await check("costs scroll with arrows, page keys, home and end, and keep a long 
 })
 
 const settle = (ms = 40) => new Promise((resolve) => setTimeout(resolve, ms))
-// Wait for file access, which has no fixed duration; the assertion that follows reports a timeout.
-const eventually = async (probe) => {
-  for (let i = 0; i < 250 && !(await probe()); i++) await settle(20)
-}
-const savedLayout = (file) => existsSync(file) ? JSON.parse(readFileSync(file, "utf8")).grouping : undefined
 
 await check("picker menu retains its mouse target when hover changes selection during a click", async () => {
   const harness = await createHarness({ width: 80, height: 24, sessions, source })
@@ -927,17 +922,16 @@ await check("/sesh-grouping switches the open sidebar and saves the choice", asy
     const flat = await settled()
     assert.doesNotMatch(flat, /▾ \/work\/project/, flat)
     assert.match(flat, /^○ Session.*\n  project/m, flat)
-    await eventually(() => savedLayout(harness.groupingFile) === "none")
+    await harness.layoutSaved()
     assert.deepEqual(JSON.parse(readFileSync(harness.groupingFile, "utf8")), { grouping: "none", option: "directory" })
     assert.equal(harness.toasts.at(-1).message, "Sidebar: one list")
     harness.run("sesh-grouping")
     assert.match(await settled(), /▾ \/work\/project/)
-    await eventually(() => savedLayout(harness.groupingFile) === "directory")
+    await harness.layoutSaved()
+    rmSync(harness.groupingFile)
     harness.run("sesh-grouping")
     harness.run("sesh-grouping")
-    // Time for both writes: the first may be replaced too quickly to observe.
-    await settle(400)
-    await eventually(() => savedLayout(harness.groupingFile) === "directory")
+    await harness.layoutSaved()
     assert.equal(JSON.parse(readFileSync(harness.groupingFile, "utf8")).grouping, "directory", "quick toggles save the last choice")
   } finally { harness.close() }
 })
@@ -951,14 +945,9 @@ for (const [name, savedGrouping, options, flat] of [
   await check(name, async () => {
     const harness = await createHarness({ width: 42, height: 30, source, sessions, options, savedGrouping })
     try {
-      let frame = await harness.sidebar()
-      const isFlat = () => !frame.includes("▾ /work/project")
-      await eventually(async () => {
-        await harness.setup.flush()
-        frame = harness.setup.captureCharFrame()
-        return isFlat() === flat
-      })
-      assert.equal(isFlat(), flat, frame)
+      await harness.layoutSaved()
+      const frame = await harness.sidebar()
+      assert.equal(!frame.includes("▾ /work/project"), flat, frame)
     } finally { harness.close() }
   })
 }
@@ -966,7 +955,7 @@ for (const [name, savedGrouping, options, flat] of [
 await check("a changed option discards the saved choice for good", async () => {
   const harness = await createHarness({ width: 42, height: 30, source, sessions, options: { sidebarGrouping: "none" }, savedGrouping: '{"grouping":"directory","option":"directory"}' })
   try {
-    await eventually(() => !existsSync(harness.groupingFile))
+    await harness.layoutSaved()
     assert.equal(existsSync(harness.groupingFile), false)
   } finally { harness.close() }
 })
@@ -978,7 +967,7 @@ await check("/sesh-grouping never writes over the pins file", async () => {
   try {
     writeFileSync(pinsFile, '{"sessions":["ses_dlg0"],"directories":[]}')
     harness.run("sesh-grouping")
-    await eventually(() => savedLayout(`${pinsFile}.sidebar.json`) === "none")
+    await harness.layoutSaved()
     assert.deepEqual(JSON.parse(readFileSync(pinsFile, "utf8")), { sessions: ["ses_dlg0"], directories: [] })
     assert.equal(JSON.parse(readFileSync(`${pinsFile}.sidebar.json`, "utf8")).grouping, "none")
   } finally { harness.close() }
@@ -991,7 +980,7 @@ await check("a disposed instance cannot apply its late saved choice", async () =
     harness.dispose()
     // Async: opening a pipe blocks until the plugin opens it for reading.
     await writeFile(harness.groupingFile, '{"grouping":"none","option":"directory"}')
-    await settle(50)
+    await harness.layoutSaved()
     assert.match(await harness.sidebar(), /▾ \/work\/project/)
   } finally { harness.close() }
 })
@@ -1014,7 +1003,6 @@ for (const hosted of [false, true]) {
         const frame = await settled()
         assert.match(frame, /▸ Title 81 end/, frame)
         assert.doesNotMatch(frame, /option\+d again/, frame)
-        await eventually(() => savedLayout(harness.groupingFile) === (i ? "directory" : "none"))
       }
       assert.throws(() => harness.press("y"), /No binding/, "the armed delete is gone")
       const row = rowAt(harness.setup.captureCharFrame(), "Title 81 end")
@@ -1022,7 +1010,7 @@ for (const hosted of [false, true]) {
       assert.match(await settled(), /Rename/)
       harness.run("sesh-grouping")
       assert.doesNotMatch(await settled(), /Rename/)
-      await eventually(() => savedLayout(harness.groupingFile) === "none")
+      await harness.layoutSaved()
     } finally { harness.close() }
   })
 }
