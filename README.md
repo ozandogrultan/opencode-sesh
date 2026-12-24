@@ -253,6 +253,7 @@ recent.
 | --- | --- |
 | `/sesh` | Open the full picker |
 | `/sesh-costs` | Per-project cost digest: 24h and total spend, sessions with cost, and an all-projects total (↑/↓, PgUp/PgDn scroll) |
+| `/sesh-grouping` | Switch the sidebar between directory groups and one list |
 | `/sesh-needs` | Sessions waiting on you (Enter opens) |
 | `option+o` | Open the full picker (also in the command palette) |
 | Type | Search titles, directories and transcript text |
@@ -318,6 +319,15 @@ terminals ignore.
 **Sessions** section below or above OpenCode's native sidebar sections. With
 `"append"`, native todos appear above Sessions when available.
 
+`sidebarGrouping` (`"directory"` or `"none"`, default: `"directory"`) controls
+whether the section groups sessions under directory headings. With `"none"` it is
+one list: pinned sessions first, then sessions in pinned directories, then the
+rest, each newest first. Each session shows a short directory name on a second
+line, with ★ for a pinned directory. **Needs input** keeps its heading and stays
+above the list, newest first regardless of pins. The picker stays grouped.
+`/sesh-grouping` switches between the two at once and remembers the choice
+across restarts, until you change `sidebarGrouping`.
+
 `showSidebar` (boolean, default: `true`) controls whether the **Sessions** section
 appears in the sidebar. Set it to `false` to hide the section while keeping the
 home list, session picker, and other commands available. OpenCode's native sidebar
@@ -330,7 +340,7 @@ the `opencode.json` entry unchanged:
   "plugins": [
     {
       "package": "opencode-sesh",
-      "options": { "showSidebar": true, "showHome": true, "sidebarPlacement": "append" }
+      "options": { "showSidebar": true, "showHome": true, "sidebarPlacement": "append", "sidebarGrouping": "directory" }
     }
   ]
 }

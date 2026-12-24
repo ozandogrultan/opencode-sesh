@@ -1880,7 +1880,7 @@ type ScrollNode = { parent?: ScrollNode | null; scrollChildIntoView?: (child: an
 
 type TreeRow =
   | { kind: "group"; dir: string; label: string; count: number }
-  | { kind: "item"; entry: Entry; last: boolean }
+  | { kind: "item"; entry: Entry; last: boolean; flat?: boolean; gap?: boolean }
 
 type PickerRow =
   | { kind: "group"; dir: string; label: string; count: number; pinned: boolean; continued?: boolean }
@@ -2261,6 +2261,15 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
 
   const shownEntries = createMemo(() => filteredEntries())
 
+  const flat = () => sidebarGrouping(props.api) === "none"
+  const dirLabels = createMemo(() => flat() ? homeDirLabels(shownEntries().map((entry) => entry.dir), home) : new Map<string, string>())
+  const flatDir = (entry: Entry) =>
+    `${props.pins().directories.includes(entry.dir) ? "★ " : ""}${dirLabels().get(entry.dir) ?? shortDir(entry.dir, home)}`
+  const rowTitle = (entry: Entry) => {
+    const star = props.pins().sessions.includes(entry.id) ? "★ " : ""
+    return star + (flat() ? entry.title : truncateCells(entry.title, SIDEBAR_TITLE_WIDTH - star.length))
+  }
+
   const NEEDS_INPUT_DIR = "__needs_input__"
   const waitingEntries = createMemo(() => {
     const ids = waiting()
@@ -2274,9 +2283,16 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
       rows.push({ kind: "group", dir: NEEDS_INPUT_DIR, label: "Needs input", count: pending.length })
       if (!collapsed()[NEEDS_INPUT_DIR] || query().trim()) {
         for (let i = 0; i < pending.length; i++) {
-          rows.push({ kind: "item", entry: pending[i], last: i === pending.length - 1 })
+          rows.push({ kind: "item", entry: pending[i], last: i === pending.length - 1, flat: flat() })
         }
       }
+    }
+    if (flat()) {
+      const rest = pinnedFirst(shownEntries().filter((entry) => !waiting().has(entry.id)), props.pins())
+      rest.forEach((entry, i) => rows.push({
+        kind: "item", entry, last: i === rest.length - 1, flat: true, gap: i === 0,
+      }))
+      return rows
     }
     const groups = new Map<string, Entry[]>()
     for (const entry of shownEntries()) {
@@ -2391,6 +2407,15 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
     else if (cursor() >= rows.length) setCursor(Math.max(0, rows.length - 1))
     previousRows = rows
   })
+
+  // New rows have no position until the next layout.
+  const revealSoon = (id?: string) => { setTimeout(() => revealRow(id), 0) }
+  // Switching the layout moves every row: drop what was anchored to one.
+  createEffect(on(flat, () => {
+    menu.close()
+    cancelDelete()
+    if (navActive()) revealSoon(itemRows()[cursor()]?.id)
+  }, { defer: true }))
 
   // Marker only: a spinner for a working agent, the open-session dot, and the
   // neutral row for idle sessions. Titles stay plain and no status text is
@@ -2804,8 +2829,9 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
               <box
                 ref={(ref: ScrollNode) => { rowNode = ref; rowNodes.set(row.entry.id, ref) }}
                 flexDirection="column"
-                paddingLeft={1}
-                paddingRight={1}
+                marginTop={row.gap ? 1 : 0}
+                paddingLeft={row.flat ? 0 : 1}
+                paddingRight={row.flat ? 0 : 1}
                 backgroundColor={
                   isActive(row.entry.id) && row.entry.id !== currentID()
                     ? theme().backgroundElement
@@ -2841,7 +2867,7 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
               >
                 <box flexDirection="row" gap={1}>
                 <text flexShrink={0}>
-                  <span style={{ fg: theme().textMuted }}>{row.last ? "└" : "├"}</span>
+                  <span style={{ fg: theme().textMuted }}>{row.flat ? "" : row.last ? "└" : "├"}</span>
                   <span
                     style={{
                       fg: isPendingDelete(row.entry.id)
@@ -2858,7 +2884,7 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
                 </text>
                 <Highlighted
                   fit
-                  text={`${props.pins().sessions.includes(row.entry.id) ? "★ " : ""}${truncateCells(row.entry.title, SIDEBAR_TITLE_WIDTH - (props.pins().sessions.includes(row.entry.id) ? 2 : 0))}`}
+                  text={rowTitle(row.entry)}
                   query={search.titleQuery(row.entry)}
                   color={isPendingDelete(row.entry.id) ? theme().error : theme().text}
                   matchColor={theme().warning}
@@ -2867,6 +2893,11 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
                   {isPendingDelete(row.entry.id) ? "option+d again" : ago(row.entry.updated)}
                 </text>
                 </box>
+                <Show when={row.flat}>
+                  <box flexDirection="row" paddingLeft={2}>
+                    <Highlighted fit text={flatDir(row.entry)} query="" color={theme().textMuted} matchColor={theme().warning} />
+                  </box>
+                </Show>
                 <Show when={excerpt()}>
                   {(match: Accessor<string>) => (
                     <box flexDirection="row" gap={1} paddingLeft={2}>
@@ -3325,6 +3356,44 @@ function HomeBottom(props: { api: TuiPluginApi } & PinProps) {
   )
 }
 
+type Grouping = "directory" | "none"
+const groupingOption = (api: TuiPluginApi): Grouping => (api.options?.sidebarGrouping === "none" ? "none" : "directory")
+// Never the pins file itself, whatever name SESH_PINS_FILE gives it.
+const groupingPath = () => process.env.SESH_PINS_FILE
+  ? `${process.env.SESH_PINS_FILE}.sidebar.json`
+  : join(dirname(pinsPath()), "sidebar.json")
+// One queue for reads and writes, shared by instances across plugin reloads.
+let groupingQueue: Promise<void> = Promise.resolve()
+// The /sesh-grouping choice; undefined follows the sidebarGrouping option.
+const [chosenGrouping, setChosenGrouping] = createSignal<Grouping>()
+const sidebarGrouping = (api: TuiPluginApi): Grouping => chosenGrouping() ?? groupingOption(api)
+
+// A saved choice records the option it overrode; editing the option discards it.
+async function readGrouping(option: Grouping): Promise<Grouping | undefined> {
+  try {
+    const saved = JSON.parse(await readFile(groupingPath(), "utf8")) as { grouping?: unknown; option?: unknown } | null
+    if (saved?.option !== option) {
+      await unlink(groupingPath())
+      return undefined
+    }
+    return saved.grouping === "none" || saved.grouping === "directory" ? saved.grouping : undefined
+  } catch {
+    return undefined
+  }
+}
+
+async function writeGrouping(grouping: Grouping, option: Grouping): Promise<void> {
+  const file = groupingPath()
+  const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}`
+  await mkdir(dirname(file), { recursive: true })
+  try {
+    await writeFile(tmp, JSON.stringify({ grouping, option }) + "\n", { mode: 0o600 })
+    await rename(tmp, file)
+  } finally {
+    await unlink(tmp).catch(() => {})
+  }
+}
+
 const tui: TuiPlugin = async (api) => {
   const workspaceOption = api.options?.workspaceCommand
   if (workspaceOption !== undefined && !isWorkspaceTemplate(workspaceOption)) {
@@ -3334,6 +3403,22 @@ const tui: TuiPlugin = async (api) => {
     })
   }
   const [pins, setPins] = createSignal<Pins>(emptyPins())
+  // Module state outlives a plugin reload, which may bring a changed option.
+  setChosenGrouping(undefined)
+  let disposed = false
+  onCleanup(() => { disposed = true })
+  groupingQueue = groupingQueue.then(async () => {
+    const saved = await readGrouping(groupingOption(api))
+    if (saved && !disposed && !chosenGrouping()) setChosenGrouping(saved)
+  })
+  const toggleGrouping = () => {
+    const next: Grouping = sidebarGrouping(api) === "none" ? "directory" : "none"
+    setChosenGrouping(next)
+    api.ui.toast({ message: next === "none" ? "Sidebar: one list" : "Sidebar: grouped by directory", variant: "info" })
+    groupingQueue = groupingQueue.then(() => writeGrouping(next, groupingOption(api))).catch((error) => {
+      api.ui.toast({ message: withReason("Could not save the sidebar layout", error), variant: "error" })
+    })
+  }
   // Keep exploratory context while the plugin remains loaded; a full OpenCode
   // restart starts with a clean picker rather than an old cross-project filter.
   let pickerState: PickerFilters = {
@@ -4693,6 +4778,14 @@ const tui: TuiPlugin = async (api) => {
         void openNeeds(true)
       },
     },
+    ...(api.options?.showSidebar === false ? [] : [{
+      title: "Toggle sidebar directory grouping",
+      value: "sesh.grouping",
+      description: "Switch the sidebar between directory groups and one list",
+      category: "Sessions",
+      slash: { name: "sesh-grouping" },
+      onSelect: toggleGrouping,
+    }]),
   ])
 
   const disposePickerKey = api.keymap.registerLayer({

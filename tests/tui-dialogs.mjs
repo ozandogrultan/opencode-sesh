@@ -3,7 +3,9 @@
 // with a mock host: layout regressions on small terminals cannot be caught by
 // the data-layer tests. An optional argument points at another tui.tsx.
 import assert from "node:assert/strict"
-import { readFileSync } from "node:fs"
+import { existsSync, readFileSync, writeFileSync } from "node:fs"
+import { writeFile } from "node:fs/promises"
+import { dirname, join } from "node:path"
 import stringWidth from "string-width"
 import { createHarness, session, sourcePath } from "./dialog-harness.mjs"
 
@@ -764,6 +766,11 @@ await check("costs scroll with arrows, page keys, home and end, and keep a long 
 })
 
 const settle = (ms = 40) => new Promise((resolve) => setTimeout(resolve, ms))
+// Wait for file access, which has no fixed duration; the assertion that follows reports a timeout.
+const eventually = async (probe) => {
+  for (let i = 0; i < 250 && !(await probe()); i++) await settle(20)
+}
+const savedLayout = (file) => existsSync(file) ? JSON.parse(readFileSync(file, "utf8")).grouping : undefined
 
 await check("picker menu retains its mouse target when hover changes selection during a click", async () => {
   const harness = await createHarness({ width: 80, height: 24, sessions, source })
@@ -857,6 +864,174 @@ await check("sidebar search shows matches inside collapsed groups", async () => 
   } finally { harness.close() }
 })
 
+{
+  const mixed = [
+    session(0, "Newest", "/work/app"),
+    session(1, "Asking", "/work/app"),
+    session(2, "Middle", "/other/app"),
+    session(3, "In pinned directory", "/work/starred"),
+    session(4, "Pinned session", "/work/lib"),
+  ]
+  const pins = { sessions: ["ses_dlg4"], directories: ["/work/starred"] }
+  const titles = (frame) => frame.split("\n").flatMap((line) => line.match(/Newest|Asking|Middle|In pinned|Pinned session/)?.[0] ?? [])
+
+  await check("sidebarGrouping none lists sessions flat with directory labels", async () => {
+    const harness = await createHarness({ width: 42, height: 30, source, sessions: mixed, waiting: ["ses_dlg1"], options: { sidebarGrouping: "none" } })
+    try {
+      const frame = await harness.sidebar(pins)
+      assert.deepEqual(titles(frame), ["Asking", "Pinned session", "In pinned", "Newest", "Middle"], frame)
+      assert.match(frame, /▾ Needs input/, frame)
+      assert.doesNotMatch(frame, /▾ .*\/(work|other)/, frame)
+      assert.match(frame, /^○ Newest +now *\n  work\/app *$/m, frame)
+      assert.match(frame, /^○ Middle +2m *\n  other\/app *$/m, frame)
+      assert.match(frame, /^○ In pinned directory +3m *\n  ★ starred *$/m, frame)
+      assert.match(frame, /^○ Asking +1m *\n  work\/app *\n *\n○ ★ Pinned session/m, "a blank line ends Needs input\n" + frame)
+      const row = rowAt(frame, "Middle")
+      await harness.setup.mockMouse.click(row.x, row.y)
+      assert.deepEqual(harness.navigations.at(-1), ["session", { sessionID: "ses_dlg2" }])
+    } finally { harness.close() }
+  })
+
+  for (const width of [24, 30, 36, 42, 60]) {
+    await check(`flat sidebar at ${width} columns gives titles the full width above their directory`, async () => {
+      const harness = await createHarness({ width, height: 40, source, sessions, options: { sidebarGrouping: "none" } })
+      try {
+        const frame = await harness.sidebar()
+        const rows = frame.split("\n").filter((line) => line.includes("○"))
+        assert.equal(rows.length, sessions.length, frame)
+        for (const row of rows) {
+          assert.match(row, /^○ Session.*…\s+(now|\d+m)\s*$/, frame)
+          assert.ok(row.indexOf("…") >= width - 8, "the title fills the row\n" + frame)
+        }
+        assert.equal(frame.match(/^  project *$/gm)?.length, sessions.length, frame)
+        assert.match(frame, /search… *\n *\n○/, "a blank line separates the search box\n" + frame)
+      } finally { harness.close() }
+    })
+  }
+
+  await check("an unknown sidebarGrouping keeps directory headings", async () => {
+    const harness = await createHarness({ width: 42, height: 30, source, sessions: mixed, options: { sidebarGrouping: "invalid" } })
+    try {
+      const frame = await harness.sidebar(pins)
+      assert.match(frame, /▾ \/work\/app/, frame)
+    } finally { harness.close() }
+  })
+}
+
+await check("/sesh-grouping switches the open sidebar and saves the choice", async () => {
+  const harness = await createHarness({ width: 42, height: 30, source, sessions })
+  const settled = async () => { await settle(30); for (let i = 0; i < 4; i++) await harness.setup.flush(); return harness.setup.captureCharFrame() }
+  try {
+    assert.match(await harness.sidebar(), /▾ \/work\/project/)
+    harness.run("sesh-grouping")
+    const flat = await settled()
+    assert.doesNotMatch(flat, /▾ \/work\/project/, flat)
+    assert.match(flat, /^○ Session.*\n  project/m, flat)
+    await eventually(() => savedLayout(harness.groupingFile) === "none")
+    assert.deepEqual(JSON.parse(readFileSync(harness.groupingFile, "utf8")), { grouping: "none", option: "directory" })
+    assert.equal(harness.toasts.at(-1).message, "Sidebar: one list")
+    harness.run("sesh-grouping")
+    assert.match(await settled(), /▾ \/work\/project/)
+    await eventually(() => savedLayout(harness.groupingFile) === "directory")
+    harness.run("sesh-grouping")
+    harness.run("sesh-grouping")
+    // Time for both writes: the first may be replaced too quickly to observe.
+    await settle(400)
+    await eventually(() => savedLayout(harness.groupingFile) === "directory")
+    assert.equal(JSON.parse(readFileSync(harness.groupingFile, "utf8")).grouping, "directory", "quick toggles save the last choice")
+  } finally { harness.close() }
+})
+
+for (const [name, savedGrouping, options, flat] of [
+  ["a saved choice survives a restart", '{"grouping":"none","option":"directory"}', {}, true],
+  ["a saved choice can restore groups", '{"grouping":"directory","option":"none"}', { sidebarGrouping: "none" }, false],
+  ["a changed option beats the saved choice", '{"grouping":"directory","option":"directory"}', { sidebarGrouping: "none" }, true],
+  ["a corrupt saved choice falls back to the option", "{", { sidebarGrouping: "none" }, true],
+]) {
+  await check(name, async () => {
+    const harness = await createHarness({ width: 42, height: 30, source, sessions, options, savedGrouping })
+    try {
+      let frame = await harness.sidebar()
+      const isFlat = () => !frame.includes("▾ /work/project")
+      await eventually(async () => {
+        await harness.setup.flush()
+        frame = harness.setup.captureCharFrame()
+        return isFlat() === flat
+      })
+      assert.equal(isFlat(), flat, frame)
+    } finally { harness.close() }
+  })
+}
+
+await check("a changed option discards the saved choice for good", async () => {
+  const harness = await createHarness({ width: 42, height: 30, source, sessions, options: { sidebarGrouping: "none" }, savedGrouping: '{"grouping":"directory","option":"directory"}' })
+  try {
+    await eventually(() => !existsSync(harness.groupingFile))
+    assert.equal(existsSync(harness.groupingFile), false)
+  } finally { harness.close() }
+})
+
+await check("/sesh-grouping never writes over the pins file", async () => {
+  const harness = await createHarness({ width: 42, height: 30, source, sessions })
+  const pinsFile = join(dirname(harness.groupingFile), "sidebar.json")
+  process.env.SESH_PINS_FILE = pinsFile
+  try {
+    writeFileSync(pinsFile, '{"sessions":["ses_dlg0"],"directories":[]}')
+    harness.run("sesh-grouping")
+    await eventually(() => savedLayout(`${pinsFile}.sidebar.json`) === "none")
+    assert.deepEqual(JSON.parse(readFileSync(pinsFile, "utf8")), { sessions: ["ses_dlg0"], directories: [] })
+    assert.equal(JSON.parse(readFileSync(`${pinsFile}.sidebar.json`, "utf8")).grouping, "none")
+  } finally { harness.close() }
+})
+
+await check("a disposed instance cannot apply its late saved choice", async () => {
+  const harness = await createHarness({ width: 42, height: 30, source, sessions, savedGrouping: "fifo" })
+  try {
+    await settle(30)
+    harness.dispose()
+    // Async: opening a pipe blocks until the plugin opens it for reading.
+    await writeFile(harness.groupingFile, '{"grouping":"none","option":"directory"}')
+    await settle(50)
+    assert.match(await harness.sidebar(), /▾ \/work\/project/)
+  } finally { harness.close() }
+})
+
+for (const hosted of [false, true]) {
+  await check(`switching the layout keeps the selection visible and drops menus and armed deletes (${hosted ? "host" : "own"} scrollbox)`, async () => {
+    const many = Array.from({ length: 82 }, (_, index) => session(index, `Title ${index} end`))
+    const harness = await createHarness({ width: 37, height: 21, source, sessions: many })
+    const settled = async () => { await settle(30); for (let i = 0; i < 4; i++) await harness.setup.flush(); return harness.setup.captureCharFrame() }
+    try {
+      const heading = rowAt(await harness.sidebar(undefined, hosted), "Sessions (82)")
+      await harness.setup.mockMouse.click(heading.x, heading.y)
+      await settled()
+      harness.press("end")
+      await settled()
+      harness.press("alt+d")
+      assert.match(await settled(), /Title 81 end.*option\+d again/)
+      for (let i = 0; i < 2; i++) {
+        harness.run("sesh-grouping")
+        const frame = await settled()
+        assert.match(frame, /▸ Title 81 end/, frame)
+        assert.doesNotMatch(frame, /option\+d again/, frame)
+        await eventually(() => savedLayout(harness.groupingFile) === (i ? "directory" : "none"))
+      }
+      assert.throws(() => harness.press("y"), /No binding/, "the armed delete is gone")
+      const row = rowAt(harness.setup.captureCharFrame(), "Title 81 end")
+      await harness.setup.mockMouse.click(row.x, row.y, 2)
+      assert.match(await settled(), /Rename/)
+      harness.run("sesh-grouping")
+      assert.doesNotMatch(await settled(), /Rename/)
+      await eventually(() => savedLayout(harness.groupingFile) === "none")
+    } finally { harness.close() }
+  })
+}
+
+await check("/sesh-grouping is absent without a sidebar list", async () => {
+  const harness = await createHarness({ width: 42, height: 30, source, sessions, options: { showSidebar: false } })
+  try { assert.deepEqual(harness.slashes, ["sesh", "sesh-costs", "sesh-needs"]) } finally { harness.close() }
+})
+
 await check("a long sidebar list never squeezes out the search box", async () => {
   const many = Array.from({ length: 60 }, (_, index) => session(index, `Title ${index}`))
   const harness = await createHarness({ width: 80, height: 30, source, sessions: many })
@@ -867,7 +1042,7 @@ await check("a long sidebar list never squeezes out the search box", async () =>
   } finally { harness.close() }
 })
 
-for (const sidebarGrouping of ["directory"]) {
+for (const sidebarGrouping of ["directory", "none"]) {
   for (const hosted of [false, true]) {
     await check(`sidebar keyboard selection stays on screen (${sidebarGrouping}, ${hosted ? "host" : "own"} scrollbox)`, async () => {
       const many = Array.from({ length: 40 }, (_, index) => session(index, `Title ${index} end`))
@@ -881,6 +1056,7 @@ for (const sidebarGrouping of ["directory"]) {
           harness.press(key)
           const frame = await settled()
           assert.match(frame, new RegExp(`▸ ${title}`), `${key}\n${frame}`)
+          if (sidebarGrouping === "none") assert.match(frame, new RegExp(`▸ ${title}.*\\n  project`), `${key} shows the whole row\n${frame}`)
         }
         harness.press("alt+d")
         const armed = await settled()
@@ -893,6 +1069,66 @@ for (const sidebarGrouping of ["directory"]) {
     })
   }
 }
+
+for (const hosted of [false, true]) {
+  await check(`arming a delete reveals a partly scrolled row (${hosted ? "host" : "own"} scrollbox)`, async () => {
+    const many = Array.from({ length: 82 }, (_, index) => session(index, `Title ${index} end`))
+    const harness = await createHarness({ width: 37, height: 21, source, sessions: many, options: { sidebarGrouping: "none" } })
+    const settled = async () => { for (let i = 0; i < 4; i++) await harness.setup.flush(); return harness.setup.captureCharFrame() }
+    try {
+      let frame = await harness.sidebar(undefined, hosted)
+      const top = hosted ? 0 : 2
+      const cut = () => /^  project/.test(frame.split("\n")[top])
+      for (let i = 0; i < 40 && !cut(); i++) {
+        await harness.setup.mockMouse.scroll(5, 10, "down")
+        frame = await settled()
+      }
+      assert.ok(cut(), "could not scroll a row half out of view\n" + frame)
+      await harness.setup.mockMouse.moveTo(4, top)
+      await settled()
+      harness.press("alt+d")
+      const armed = await settled()
+      assert.match(armed, /Title \d+ end.*option\+d again/, armed)
+    } finally { harness.close() }
+  })
+}
+
+await check("flat sidebar ends wide titles and directories with an ellipsis", async () => {
+  const harness = await createHarness({ width: 37, height: 12, source, options: { sidebarGrouping: "none" },
+    sessions: [session(0, "会話".repeat(20), `/work/${"資料".repeat(20)}`)] })
+  try {
+    const lines = (await harness.sidebar()).split("\n")
+    assert.match(lines.find((line) => line.includes("会話")), /話?会?…\s+now/, lines.join("\n"))
+    assert.match(lines.find((line) => line.includes("資料")), /…\s*$/, lines.join("\n"))
+  } finally { harness.close() }
+})
+
+await check("flat sidebar directory lines and search excerpts belong to their session", async () => {
+  const harness = await createHarness({ width: 80, height: 40, source, options: { sidebarGrouping: "none" },
+    sessions: [session(0, "Alpha title"), session(1, "Beta title", "/work/other")],
+    texts: { ses_dlg0: "nothing here", ses_dlg1: "a lead before the needle and more" } })
+  const settled = async () => { for (let i = 0; i < 4; i++) await harness.setup.flush(); return harness.setup.captureCharFrame() }
+  try {
+    let line = rowAt(await harness.sidebar(), "other")
+    await harness.setup.mockMouse.moveTo(line.x, line.y)
+    assert.match(await settled(), /▸ Beta title/)
+    await harness.setup.mockMouse.click(line.x, line.y, 2)
+    const menu = await settled()
+    assert.match(menu, /Rename/, menu)
+    harness.press("escape")
+    const box = rowAt(await settled(), "search…")
+    await harness.setup.mockMouse.click(box.x, box.y)
+    await harness.setup.flush()
+    await harness.setup.mockInput.typeText("needle")
+    await settle(150)
+    const found = await settled()
+    assert.match(found, /Beta title.*\n  other *\n  ↳ .*needle/, found)
+    assert.doesNotMatch(found, /Alpha title/, found)
+    line = rowAt(found, "↳")
+    await harness.setup.mockMouse.click(line.x, line.y)
+    assert.deepEqual(harness.navigations.at(-1), ["session", { sessionID: "ses_dlg1" }])
+  } finally { harness.close() }
+})
 
 await check("sidebar excerpts show the match at the host's sidebar width", async () => {
   const harness = await createHarness({ width: 38, height: 30, source, sessions: [session(0, "Alpha title")],

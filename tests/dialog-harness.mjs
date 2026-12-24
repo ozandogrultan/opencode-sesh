@@ -3,7 +3,8 @@
 // section) through tui() with a mock host API: layout regressions on small
 // terminals cannot be caught by the data-layer tests.
 import assert from "node:assert/strict"
-import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { execFileSync } from "node:child_process"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Database } from "bun:sqlite"
@@ -106,7 +107,7 @@ export const session = (index, title, dir = "/work/project") => ({
   time: { created: Date.now() - index * 60000 - 5000, updated: Date.now() - index * 60000 },
 })
 
-export async function createHarness({ width, height, sessions, waiting = [], costRows = [], transcript = "", source, indexDelay = 0, messages = [], texts = {}, options = {} }) {
+export async function createHarness({ width, height, sessions, waiting = [], costRows = [], transcript = "", source, indexDelay = 0, messages = [], texts = {}, options = {}, savedGrouping }) {
   const restoreEnv = stripWorkspaceEnv()
   const panel = await loadPanel(source)
   const setup = await createTestRenderer({ width, height })
@@ -141,6 +142,9 @@ export async function createHarness({ width, height, sessions, waiting = [], cos
   process.env.SESH_DB = dbPath
   const previousPins = process.env.SESH_PINS_FILE
   process.env.SESH_PINS_FILE = join(dir, "pins.json")
+  const groupingFile = join(dir, "pins.json.sidebar.json")
+  if (savedGrouping === "fifo") execFileSync("mkfifo", [groupingFile])
+  else if (savedGrouping !== undefined) writeFileSync(groupingFile, savedGrouping)
   const api = {
     options,
     renderer: setup.renderer,
@@ -222,7 +226,7 @@ export async function createHarness({ width, height, sessions, waiting = [], cos
     return setup.captureCharFrame()
   }
   return {
-    api, setup, panel, layers, toasts, navigations, forgotten, renamed, updates, copies, command, show, setMode,
+    api, setup, panel, groupingFile, get slashes() { return commands.map((entry) => entry.slash?.name) }, layers, toasts, navigations, forgotten, renamed, updates, copies, command, show, setMode,
     set copyResult(value) { copyResult = value },
     // Resize the terminal and the dialog host together, as the real host does.
     async resize(columns, rows, dialogWidth) {
@@ -248,6 +252,7 @@ export async function createHarness({ width, height, sessions, waiting = [], cos
       assert.ok(binding, `No binding for ${key}`)
       binding.cmd()
     },
+    dispose() { disposeRoot() },
     async sidebar(pins = { sessions: [], directories: [] }, hosted = false) {
       const entries = sessions.map((entry) => ({ id: entry.id, title: entry.title, dir: entry.directory, group: entry.directory, updated: entry.time.updated }))
       await render(() => panel.SidebarHost({ width, height, hosted, panelProps: {
