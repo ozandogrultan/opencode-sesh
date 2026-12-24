@@ -1876,7 +1876,12 @@ function createTranscriptPreview(api: TuiPluginApi) {
   return { open, closeIfOpen }
 }
 
-type ScrollNode = { parent?: ScrollNode | null; scrollChildIntoView?: (child: any) => void }
+type ScrollNode = {
+  parent?: ScrollNode | null
+  screenY: number
+  height: number
+  scrollChildIntoView?: (child: any) => void
+}
 
 type TreeRow =
   | { kind: "group"; dir: string; label: string; count: number }
@@ -2387,6 +2392,7 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
   const moveCursor = (delta: number) => {
     const count = itemRows().length
     if (count === 0) return
+    cancelDelete()
     setCursor((value) => Math.max(0, Math.min(count - 1, value + delta)))
     revealRow(itemRows()[cursor()]?.id)
   }
@@ -2397,6 +2403,23 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
     const row = rowNodes.get(id)
     if (!row) return
     for (let node = row.parent; node; node = node.parent) node.scrollChildIntoView?.(row)
+  }
+  // Whether the row's first line, which carries the delete prompt, is on screen.
+  const isOnScreen = (id: string) => {
+    const row = rowNodes.get(id)
+    if (!row || row.screenY < 0 || row.screenY >= props.api.renderer.height) return false
+    for (let node = row.parent; node; node = node.parent) {
+      if (node.scrollChildIntoView && (row.screenY < node.screenY || row.screenY >= node.screenY + node.height)) return false
+    }
+    return true
+  }
+  // Whether the last frame showed the armed row's prompt.
+  let promptDrawn = false
+  const afterFrame = () => {
+    const armed = pendingDelete()
+    promptDrawn = armed !== undefined && isOnScreen(armed)
+    const target = menuState()?.entry.id
+    if (target && !isOnScreen(target)) queueMicrotask(() => menu.close())
   }
   let previousRows: Entry[] = []
   createEffect(() => {
@@ -2417,6 +2440,19 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
     if (navActive()) revealSoon(itemRows()[cursor()]?.id)
   }, { defer: true }))
 
+  // Follow the armed row when it moves; a refresh that leaves it in place must
+  // not undo the user's own scrolling.
+  createEffect(on(itemRows, (rows, before) => {
+    const armed = pendingDelete()
+    if (!armed) return
+    const position = rows.findIndex((entry) => entry.id === armed)
+    if (position < 0) cancelDelete()
+    else if (rows.slice(0, position + 1).some((entry, i) => entry.id !== before?.[i]?.id)) {
+      promptDrawn = false
+      revealSoon(armed)
+    }
+  }))
+
   // Marker only: a spinner for a working agent, the open-session dot, and the
   // neutral row for idle sessions. Titles stay plain and no status text is
   // rendered.
@@ -2433,13 +2469,17 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
   // Deleting is irreversible, so option+d arms the row and a second option+d (or y)
   // commits it. The arm survives pointer movement — edge-hover flicker must
   // not eat the confirm — and is cleared by the five-second timeout, n, Esc,
-  // collapsing the section, or the delete itself.
+  // keyboard movement, collapsing the section, or the delete itself.
   const requestDelete = (entry: Entry) => {
     if (deleting()) return
     if (pendingDelete() === entry.id) {
-      void deleteEntry(entry)
+      confirmArmed()
       return
     }
+    armDelete(entry)
+  }
+  const armDelete = (entry: Entry) => {
+    promptDrawn = false
     revealRow(entry.id)
     setPendingDelete(entry.id)
     if (confirmTimer) clearTimeout(confirmTimer)
@@ -2448,13 +2488,18 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
 
   // The confirm always targets the visibly armed row ("ctrl+x again"),
   // wherever the pointer or cursor currently is. Returns true when an arm
-  // was pending (and is now committed or discarded as stale).
+  // was pending. Never deletes an unseen session: one out of view is shown
+  // again (or disarmed if it cannot be), and presses before the prompt is drawn
+  // are ignored.
   const confirmArmed = (): boolean => {
     const id = pendingDelete()
     if (!id) return false
     const entry = entries().find((e) => e.id === id)
     if (!entry) cancelDelete()
-    else void deleteEntry(entry)
+    else if (!isOnScreen(id)) {
+      armDelete(entry)
+      if (!isOnScreen(id)) cancelDelete()
+    } else if (promptDrawn) void deleteEntry(entry)
     return true
   }
 
@@ -2731,7 +2776,7 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
   })
 
   return (
-    <box flexDirection="column" paddingRight={1} flexGrow={1} flexShrink={1}>
+    <box flexDirection="column" paddingRight={1} flexGrow={1} flexShrink={1} renderAfter={afterFrame}>
       <box flexDirection="row" flexShrink={0} justifyContent="space-between" gap={1}>
         <text flexShrink={1} wrapMode="none" overflow="hidden" onMouseDown={(event: { stopPropagation: () => void }) => {
           // Sidebar-internal: keep this click from reaching the root handler,
@@ -2814,7 +2859,7 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
               }}>
                 <text flexGrow={1} flexShrink={1} wrapMode="none">
                   <span style={{ fg: theme().textMuted }}>{collapsed()[row.dir] && !query().trim() ? "▸ " : "▾ "}</span>
-                  <b>{props.pins().directories.includes(row.dir) ? "★ " : ""}{truncate(row.label, SIDEBAR_GROUP_WIDTH - (props.pins().directories.includes(row.dir) ? 2 : 0))}</b>
+                  <b>{props.pins().directories.includes(row.dir) ? "★ " : ""}{truncateCells(row.label, SIDEBAR_GROUP_WIDTH - (props.pins().directories.includes(row.dir) ? 2 : 0))}</b>
                 </text>
                 <text flexShrink={0} style={{ fg: theme().textMuted }}>
                   {" "}({row.count})
@@ -2855,6 +2900,7 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
                   if (event.button === RIGHT_BUTTON) {
                     event.stopPropagation()
                     cancelDelete()
+                    revealRow(row.entry.id)
                     menu.open(row.entry, event.x, event.y)
                   } else {
                     // Sidebar-internal: openSession releases the sidebar's own

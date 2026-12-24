@@ -194,10 +194,12 @@ export async function createHarness({ width, height, sessions, waiting = [], cos
     return waiting.map((id) => ({ id, reason: "question" }))
   })
   // A list's poll that re-publishes on forget/rename like the shared one.
+  let republish
   const mockPoll = (entries, rest) => {
     let publish
     let current = entries
     const emit = () => publish({ entries: current, running: new Set(), failed: false, ...rest })
+    republish = (next) => { current = next(current); emit() }
     return Object.assign((listener) => { publish = listener; emit(); return () => {} }, {
       forget(id) { forgotten.push(id); current = current.filter((entry) => entry.id !== id); emit() },
       rename(id, title) { renamed.push([id, title]); current = current.map((entry) => entry.id === id ? { ...entry, title } : entry); emit() },
@@ -253,6 +255,8 @@ export async function createHarness({ width, height, sessions, waiting = [], cos
       binding.cmd()
     },
     dispose() { disposeRoot() },
+    // Publish a changed list, as the next poll would.
+    republish(next) { republish(next) },
     async sidebar(pins = { sessions: [], directories: [] }, hosted = false) {
       const entries = sessions.map((entry) => ({ id: entry.id, title: entry.title, dir: entry.directory, group: entry.directory, updated: entry.time.updated }))
       await render(() => panel.SidebarHost({ width, height, hosted, panelProps: {
