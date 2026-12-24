@@ -41,6 +41,7 @@ export function stripWorkspaceEnv() {
 export async function loadPanel(source = readFileSync(sourcePath, "utf8")) {
   const fixture = `
 export { tui as __tui, SidebarSessions as __Sidebar, HomeBottom as __Home }
+export const __layoutSaved = () => groupingQueue
 export function __setDb(run) { clearTranscriptCache(); dbClient = { run, close() {} } }
 // hosted mirrors OpenCode v2.6.6 routes/session/sidebar.tsx: the slot sits
 // in the host's own scrollbox, at its natural height.
@@ -255,6 +256,8 @@ export async function createHarness({ width, height, sessions, waiting = [], cos
       binding.cmd()
     },
     dispose() { disposeRoot() },
+    // Resolves once every pending read and write of the saved layout is done.
+    layoutSaved: () => panel.__layoutSaved(),
     // Publish a changed list, as the next poll would.
     republish(next) { republish(next) },
     async sidebar(pins = { sessions: [], directories: [] }, hosted = false) {
