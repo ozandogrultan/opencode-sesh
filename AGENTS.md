@@ -203,6 +203,14 @@ when opencode exits, the picker reopens with the query preserved.
   slot; with both off (picker-only) nothing polls. In the sidebar, pinned
   directories sort first, then directory groups by recency; sessions within
   each group sort by last update regardless of pins.
+  `sidebarGrouping: "none"` drops the directory headings (never **Needs input**):
+  the rows below it sort through `pinnedFirst`; every row takes two lines, a full-width title with the
+  age above the muted `homeDirLabels` directory label (`flatDir`), flush with the heading.
+  `/sesh-grouping` toggles it live and saves the choice in `sidebar.json` beside
+  the pins (`$SESH_PINS_FILE.sidebar.json` with that override), with the option
+  value it overrode: a changed option discards it. Switching cancels an armed
+  delete, closes the menu and keeps the keyboard selection in view.
+  With `showSidebar: false` the command is not registered.
   In the home list, pinned sessions sort first.
   The home list takes no layout space: it budgets its height from its own
   measured position (`renderAfter`) down to the native status footer, so it
@@ -390,7 +398,8 @@ clear a dialog (`forkEntry` checks `alive`).
   the picker (it just prompts the model), so never ship one; the installer
   removes any leftover `commands/sesh.md`. The command API never passes slash
   arguments, so subcommands are separate registrations (`/sesh-costs`,
-  `/sesh-needs`) — all read-only. Slash commands never mutate sessions.
+  `/sesh-needs`, `/sesh-grouping`). Slash commands never mutate sessions;
+  `/sesh-grouping` only saves the sidebar layout.
 - Do not bind `<leader>l` (native `session_list`) or shadow the native
   `/sessions` command.
 - **The sidebar never binds arrow keys globally.** Keyboard navigation is
