@@ -1720,7 +1720,7 @@ function Highlighted(props: {
         }
       }}
     >
-      <Highlighted {...props} fit={false} text={truncate(props.text, Math.max(0, width() - 1))} />
+      <Highlighted {...props} fit={false} text={truncateCells(props.text, Math.max(0, width() - 1))} />
     </box>
   )
   const parts = createMemo(() => {
@@ -1875,6 +1875,8 @@ function createTranscriptPreview(api: TuiPluginApi) {
 
   return { open, closeIfOpen }
 }
+
+type ScrollNode = { parent?: ScrollNode | null; scrollChildIntoView?: (child: any) => void }
 
 type TreeRow =
   | { kind: "group"; dir: string; label: string; count: number }
@@ -2370,6 +2372,15 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
     const count = itemRows().length
     if (count === 0) return
     setCursor((value) => Math.max(0, Math.min(count - 1, value + delta)))
+    revealRow(itemRows()[cursor()]?.id)
+  }
+  // OpenCode wraps the sidebar in its own scrollbox, so the one that actually
+  // scrolls may be the host's: ask every scrollable ancestor.
+  const rowNodes = new Map<string, ScrollNode>()
+  const revealRow = (id = "") => {
+    const row = rowNodes.get(id)
+    if (!row) return
+    for (let node = row.parent; node; node = node.parent) node.scrollChildIntoView?.(row)
   }
   let previousRows: Entry[] = []
   createEffect(() => {
@@ -2404,6 +2415,7 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
       void deleteEntry(entry)
       return
     }
+    revealRow(entry.id)
     setPendingDelete(entry.id)
     if (confirmTimer) clearTimeout(confirmTimer)
     confirmTimer = setTimeout(() => setPendingDelete(undefined), 5000)
@@ -2622,13 +2634,8 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
       { key: "down", desc: "Next session", preventDefault: true, cmd: () => moveCursor(1) },
       { key: "pageup", desc: "Page up", preventDefault: true, cmd: () => moveCursor(-5) },
       { key: "pagedown", desc: "Page down", preventDefault: true, cmd: () => moveCursor(5) },
-      { key: "home", desc: "First session", preventDefault: true, cmd: () => setCursor(0) },
-      {
-        key: "end",
-        desc: "Last session",
-        preventDefault: true,
-        cmd: () => setCursor(Math.max(0, itemRows().length - 1)),
-      },
+      { key: "home", desc: "First session", preventDefault: true, cmd: () => moveCursor(-itemRows().length) },
+      { key: "end", desc: "Last session", preventDefault: true, cmd: () => moveCursor(itemRows().length) },
       {
         key: "alt+p",
         desc: "Preview session transcript",
@@ -2700,7 +2707,7 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
 
   return (
     <box flexDirection="column" paddingRight={1} flexGrow={1} flexShrink={1}>
-      <box flexDirection="row" justifyContent="space-between" gap={1}>
+      <box flexDirection="row" flexShrink={0} justifyContent="space-between" gap={1}>
         <text flexShrink={1} wrapMode="none" overflow="hidden" onMouseDown={(event: { stopPropagation: () => void }) => {
           // Sidebar-internal: keep this click from reaching the root handler,
           // which would release the nav layer this toggle just activated.
@@ -2791,8 +2798,11 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
             )
             const marker = createMemo(() => markerOf(row.entry.id))
             const excerpt = createMemo(() => search.excerpt(row.entry))
+            let rowNode: ScrollNode | undefined
+            onCleanup(() => { if (rowNodes.get(row.entry.id) === rowNode) rowNodes.delete(row.entry.id) })
             return (
               <box
+                ref={(ref: ScrollNode) => { rowNode = ref; rowNodes.set(row.entry.id, ref) }}
                 flexDirection="column"
                 paddingLeft={1}
                 paddingRight={1}
@@ -2801,17 +2811,19 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
                     ? theme().backgroundElement
                     : RGBA.fromInts(0, 0, 0, 0)
                 }
-                onMouseOver={() => {
+                onMouseOver={() => setHovered(row.entry.id)}
+                onMouseMove={() => {
                   setHovered(row.entry.id)
                   // The keyboard layer wins over the hover layer while nav is
                   // active. Keep its cursor on the hovered row so Ctrl-S/Ctrl-D
                   // cannot silently pin a different (often current) session.
+                  // Not in onMouseOver: rows scrolled under a resting pointer
+                  // fire it too, and would take the cursor from the keyboard.
                   if (navActive()) {
                     const index = itemRows().findIndex((entry) => entry.id === row.entry.id)
                     if (index >= 0) setCursor(index)
                   }
                 }}
-                onMouseMove={() => setHovered(row.entry.id)}
                 onMouseOut={() => setHovered(undefined)}
                 onMouseDown={(event: { button?: number; x: number; y: number; stopPropagation: () => void }) => {
                   if (event.button === RIGHT_BUTTON) {
@@ -2846,7 +2858,7 @@ function SidebarSessions(props: { api: TuiPluginApi } & PinProps) {
                 </text>
                 <Highlighted
                   fit
-                  text={`${props.pins().sessions.includes(row.entry.id) ? "★ " : ""}${truncate(row.entry.title, SIDEBAR_TITLE_WIDTH - (props.pins().sessions.includes(row.entry.id) ? 2 : 0))}`}
+                  text={`${props.pins().sessions.includes(row.entry.id) ? "★ " : ""}${truncateCells(row.entry.title, SIDEBAR_TITLE_WIDTH - (props.pins().sessions.includes(row.entry.id) ? 2 : 0))}`}
                   query={search.titleQuery(row.entry)}
                   color={isPendingDelete(row.entry.id) ? theme().error : theme().text}
                   matchColor={theme().warning}

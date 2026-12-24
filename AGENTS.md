@@ -400,6 +400,9 @@ clear a dialog (`forkEntry` checks `alive`).
   again (with search, hover and any armed delete), so the sidebar cannot
   shadow the composer afterwards. Sidebar-internal clicks stop propagation so
   the outside-click release cannot undo them.
+  OpenCode puts the sidebar in its own scrollbox, so keyboard movement and arming
+  a delete ask every scrollable ancestor to reveal the row (`revealRow`); hover
+  never scrolls.
   Cursor state is derived from `itemRows()`, so hover and cursor resolve to the
   same row. The section lists every session with no row cap
   (`tests/tui.mjs` asserts the cap stays out); overflow scrolls inside the
