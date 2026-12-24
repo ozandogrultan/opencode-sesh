@@ -863,8 +863,36 @@ await check("a long sidebar list never squeezes out the search box", async () =>
   try {
     const frame = await harness.sidebar()
     assert.match(frame, /search…/, frame)
+    assert.match(frame, /Sessions \(60\).*hide/, frame)
   } finally { harness.close() }
 })
+
+for (const sidebarGrouping of ["directory"]) {
+  for (const hosted of [false, true]) {
+    await check(`sidebar keyboard selection stays on screen (${sidebarGrouping}, ${hosted ? "host" : "own"} scrollbox)`, async () => {
+      const many = Array.from({ length: 40 }, (_, index) => session(index, `Title ${index} end`))
+      const harness = await createHarness({ width: 37, height: 30, source, sessions: many, options: { sidebarGrouping } })
+      const settled = async () => { for (let i = 0; i < 4; i++) await harness.setup.flush(); return harness.setup.captureCharFrame() }
+      try {
+        const heading = rowAt(await harness.sidebar(undefined, hosted), "Sessions (40)")
+        await harness.setup.mockMouse.click(heading.x, heading.y)
+        await settled()
+        for (const [key, title] of [["end", "Title 39 end"], ["pageup", "Title 34 end"], ["home", "Title 0 end"], ["pagedown", "Title 5 end"], ["end", "Title 39 end"]]) {
+          harness.press(key)
+          const frame = await settled()
+          assert.match(frame, new RegExp(`▸ ${title}`), `${key}\n${frame}`)
+        }
+        harness.press("alt+d")
+        const armed = await settled()
+        assert.match(armed, /▸ Title 39 end.*option\+d again/, armed)
+        harness.press("n")
+        const other = rowAt(await settled(), "Title 37 end")
+        await harness.setup.mockMouse.moveTo(other.x, other.y)
+        assert.match(await settled(), /▸ Title 37 end/, "real pointer movement still selects")
+      } finally { harness.close() }
+    })
+  }
+}
 
 await check("sidebar excerpts show the match at the host's sidebar width", async () => {
   const harness = await createHarness({ width: 38, height: 30, source, sessions: [session(0, "Alpha title")],

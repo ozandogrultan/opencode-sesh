@@ -1151,7 +1151,7 @@ function makeApi(sessions, { latency = 0 } = {}) {
   const hover = sidebar.slice(sidebar.indexOf("const hoveredEntry"), sidebar.indexOf("// Keyboard navigation is opt-in"))
   assert.doesNotMatch(hover, /key: "\/"/, "hovering a sidebar row must not capture slash commands")
   assert.match(hover, /key: "alt\+d"/, "Option-D remains available while hovering a sidebar row")
-  assert.match(sidebar, /onMouseMove=\{\(\) => setHovered\(row\.entry\.id\)\}/)
+  assert.match(sidebar, /onMouseMove=\{\(\) => \{\s*setHovered\(row\.entry\.id\)/)
 }
 
 // Transcript preview esc label allows closing on click

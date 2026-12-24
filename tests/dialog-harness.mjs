@@ -41,7 +41,16 @@ export async function loadPanel(source = readFileSync(sourcePath, "utf8")) {
   const fixture = `
 export { tui as __tui, SidebarSessions as __Sidebar, HomeBottom as __Home }
 export function __setDb(run) { clearTranscriptCache(); dbClient = { run, close() {} } }
+// hosted mirrors OpenCode v2.6.6 routes/session/sidebar.tsx: the slot sits
+// in the host's own scrollbox, at its natural height.
 export function SidebarHost(props) {
+  if (props.hosted) return (
+    <box width={props.width} height={props.height}>
+      <scrollbox flexGrow={1} minHeight={0} horizontalScrollbarOptions={{ visible: false }}>
+        <box flexShrink={0} gap={1}><SidebarSessions {...props.panelProps} /></box>
+      </scrollbox>
+    </box>
+  )
   return <box width={props.width} height={props.height}><SidebarSessions {...props.panelProps} /></box>
 }
 export function HomeHost(props) {
@@ -239,10 +248,10 @@ export async function createHarness({ width, height, sessions, waiting = [], cos
       assert.ok(binding, `No binding for ${key}`)
       binding.cmd()
     },
-    async sidebar() {
+    async sidebar(pins = { sessions: [], directories: [] }, hosted = false) {
       const entries = sessions.map((entry) => ({ id: entry.id, title: entry.title, dir: entry.directory, group: entry.directory, updated: entry.time.updated }))
-      await render(() => panel.SidebarHost({ width, height, panelProps: {
-        api, pins: () => ({ sessions: [], directories: [] }), onTogglePin() {},
+      await render(() => panel.SidebarHost({ width, height, hosted, panelProps: {
+        api, pins: () => pins, onTogglePin() {},
         poll: mockPoll(entries, { waiting: new Map(waiting.map((id) => [id, "question"])) }),
       } }), setup.renderer)
       await setup.flush()
