@@ -43,7 +43,7 @@ export async function loadPanel(source = readFileSync(sourcePath, "utf8")) {
 export { tui as __tui, SidebarSessions as __Sidebar, HomeBottom as __Home }
 export const __layoutSaved = () => groupingQueue
 export function __setDb(run) { clearTranscriptCache(); dbClient = { run, close() {} } }
-// hosted mirrors OpenCode v2.6.6 routes/session/sidebar.tsx: the slot sits
+// hosted mirrors OpenCode v2.6.7 routes/session/sidebar.tsx: the slot sits
 // in the host's own scrollbox, at its natural height.
 export function SidebarHost(props) {
   if (props.hosted) return (
@@ -58,9 +58,9 @@ export function SidebarHost(props) {
 export function HomeHost(props) {
   return <box width={props.width} height={props.height} flexDirection="column"><box height={3} /><HomeBottom {...props.panelProps} /></box>
 }
-// Host layout verified against OpenCode v2.6.6, packages/tui/src/ui/dialog.tsx
+// Host layout verified against OpenCode v2.6.7, packages/tui/src/ui/dialog.tsx
 // (zIndex={3000} at line 98):
-// https://github.com/anomalyco/opencode/blob/v2.6.6/packages/tui/src/ui/dialog.tsx#L98
+// https://github.com/anomalyco/opencode/blob/v2.6.7/packages/tui/src/ui/dialog.tsx#L98
 // A full-screen absolute layer, a backdrop that closes on mouse-up, a content
 // box that stops mouse-up, a quarter-height anchor and one-row content padding.
 // When bumping OpenCode, re-check it and CONTEXT_MENU_Z_INDEX in tui.tsx.
